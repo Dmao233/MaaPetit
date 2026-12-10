@@ -71,6 +71,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
   const [activeView, setActiveView] = useState<StatsView>('daily');
   const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
+  const [accounts, setAccounts] = useState<FishingStatsResponse['accounts']>([]);
   const [data, setData] = useState<FishingStatsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
@@ -96,12 +97,13 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
         : await apiGet<FishingStatsResponse>(key ? `/fishing-stats?accountKey=${encodeURIComponent(key)}` : '/fishing-stats');
       if (seq !== requestSeqRef.current) return;
       setData(res);
+      setAccounts(res.accounts ?? []);
       setError('');
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       setError(String(err));
     } finally {
-      if (!silent && seq === requestSeqRef.current) setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
   }, [selectedAccountKey]);
 
@@ -113,14 +115,16 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       const res = isTauri()
         ? await invoke<FishingStatsResponse>('clear_fishing_stats', { accountKey: key })
         : await apiPost<FishingStatsResponse>(key ? `/fishing-stats/clear?accountKey=${encodeURIComponent(key)}` : '/fishing-stats/clear', {});
-      if (seq !== requestSeqRef.current) return;
-      setData(res);
-      setError('');
       toast.success('已清空本地钓鱼统计');
+      if (seq === requestSeqRef.current) {
+        setData(res);
+        setAccounts(res.accounts ?? []);
+        setError('');
+      }
     } catch (err) {
-      if (seq !== requestSeqRef.current) return;
       toast.error(`清空失败：${String(err)}`);
     } finally {
+      if (seq === requestSeqRef.current) setLoading(false);
       setClearing(false);
     }
   }, [data?.selected_key, selectedAccountKey]);
@@ -128,9 +132,19 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     void loadStats();
     if (!isTauri()) return;
+    let cancelled = false;
     let dispose: (() => void) | undefined;
-    void listen('fishing-stats-changed', () => void loadStats(true)).then((fn) => { dispose = fn; });
-    return () => dispose?.();
+    void listen('fishing-stats-changed', () => void loadStats(true)).then((fn) => {
+      if (cancelled) {
+        fn();
+        return;
+      }
+      dispose = fn;
+    });
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
   }, [loadStats]);
 
   useEffect(() => {
@@ -139,7 +153,6 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     return () => window.clearInterval(timer);
   }, [liveActive, loadStats]);
 
-  const accounts = data?.accounts ?? [];
   const activeAccountKey = selectedAccountKey ?? data?.selected_key ?? '';
   const activeAccountLabel = accounts.find((a) => a.key === activeAccountKey)?.label || activeAccountKey || '当前账号';
   const daysMap = data?.stats?.days ?? {};
@@ -211,9 +224,11 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const { modeRows, peakModeCph } = useMemo(() => {
     const rareByMode: Record<string, { gold: number; purple: number }> = {};
     for (const doc of Object.values(daysMap)) {
+      const dayRarityHint = doc.fish_rarity ? { ...knownFishRarity, ...doc.fish_rarity } : knownFishRarity;
       for (const s of doc.sessions ?? []) {
         const m = String(s.mode || 'spot');
-        const rc = countFishMapByRarity(s.fish, s.fish_rarity ?? doc.fish_rarity);
+        const sessRarityHint = s.fish_rarity ? { ...dayRarityHint, ...s.fish_rarity } : dayRarityHint;
+        const rc = countFishMapByRarity(s.fish, sessRarityHint);
         const cur = rareByMode[m] ?? { gold: 0, purple: 0 };
         rareByMode[m] = { gold: cur.gold + Math.max(rc.gold, s.gold_rarity_catches ?? 0), purple: cur.purple + Math.max(rc.purple, s.purple_catches ?? 0) };
       }
@@ -232,7 +247,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       };
     });
     return { modeRows: rows, peakModeCph: Math.max(1, ...rows.map((r) => r.cph)) };
-  }, [daysMap, totals?.by_mode]);
+  }, [daysMap, knownFishRarity, totals?.by_mode]);
 
   const kpiCells = [
     {
@@ -285,7 +300,12 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                 <select
                   aria-label="切换统计账号"
                   value={activeAccountKey}
-                  onChange={(e) => { const next = e.target.value || null; setSelectedAccountKey(next); void loadStats(false, next); }}
+                  onChange={(e) => {
+                    const next = e.target.value || null;
+                    setSelectedAccountKey(next);
+                    setData(null);
+                    setError('');
+                  }}
                   className="min-w-0 flex-1 truncate bg-transparent text-xs font-medium text-text-primary outline-none"
                 >
                   {accounts.map((acc) => <option key={acc.key} value={acc.key}>{acc.label}（{acc.days_count} 天）</option>)}
@@ -376,7 +396,7 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           )}
 
           {activeView === 'daily' && (
-            <FishingReportPanel data={data} loading={loading} error={error} accountLabel={activeAccountLabel} onRefresh={() => void loadStats()} onClear={handleClear} clearing={clearing} />
+            <FishingReportPanel key={activeAccountKey} data={data} loading={loading} error={error} accountLabel={activeAccountLabel} onRefresh={() => void loadStats()} onClear={handleClear} clearing={clearing} />
           )}
 
           {activeView === 'trends' && (

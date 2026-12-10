@@ -2,7 +2,9 @@
  * Pure analytics, trend-windowing, diagnostics, and export helpers for TaskStatsPage.
  */
 import type { FishingDayDoc, FishingMode, FishingSessionEntry, FishingTotals } from '@/components/FishingReportPanel';
-import { countFishMapByRarity, FISH_CATALOG_COUNTS, getFishRarity, normalizeFishLookupName } from '@/utils/fishRarity';
+import {
+  countFishMapByRarity, FISH_CATALOG_COUNTS, getFishRarity, isCatalogFishName, normalizeFishLookupName,
+} from '@/utils/fishRarity';
 
 export type TrendWindow = '7d' | '30d' | 'month';
 
@@ -111,7 +113,8 @@ export function buildDailyTrendSeries(
     let catches = 0, casts = 0, goldQuality = 0, purpleQuality = 0, radiant = 0, secs = 0, sessions = 0;
     if (doc && modeFilter === 'all') {
       const s = doc.summary;
-      const rc = countFishMapByRarity(doc.fish, doc.fish_rarity ?? knownFishRarity);
+      const dayRarityHint = doc.fish_rarity ? { ...knownFishRarity, ...doc.fish_rarity } : knownFishRarity;
+      const rc = countFishMapByRarity(doc.fish, dayRarityHint);
       catches = s?.catches ?? 0;
       casts = s?.casts ?? 0;
       goldQuality = Math.max(rc.gold, s?.gold_rarity_catches ?? 0);
@@ -120,9 +123,11 @@ export function buildDailyTrendSeries(
       secs = s?.duration_secs ?? 0;
       sessions = s?.sessions ?? doc.sessions?.length ?? 0;
     } else if (doc) {
+      const dayRarityHint = doc.fish_rarity ? { ...knownFishRarity, ...doc.fish_rarity } : knownFishRarity;
       for (const sess of doc.sessions ?? []) {
         if (sess.mode !== modeFilter) continue;
-        const rc = countFishMapByRarity(sess.fish, sess.fish_rarity ?? doc.fish_rarity ?? knownFishRarity);
+        const sessRarityHint = sess.fish_rarity ? { ...dayRarityHint, ...sess.fish_rarity } : dayRarityHint;
+        const rc = countFishMapByRarity(sess.fish, sessRarityHint);
         catches += sess.catches ?? 0;
         casts += sess.casts ?? 0;
         goldQuality += Math.max(rc.gold, sess.gold_rarity_catches ?? 0);
@@ -215,7 +220,7 @@ export function buildSpeciesCatalogProgress(
   const discovered = new Map<string, 'gold' | 'purple' | 'normal'>();
   for (const [name, info] of Object.entries(fishMap ?? {})) {
     const key = info && (info.count ?? 0) > 0 ? normalizeFishLookupName(name) : '';
-    if (!key) continue;
+    if (!key || !isCatalogFishName(key)) continue;
     const rarity = getFishRarity(name, info.rarity);
     const prev = discovered.get(key);
     if (!prev || rarity === 'gold' || (rarity === 'purple' && prev === 'normal')) discovered.set(key, rarity);
@@ -256,16 +261,36 @@ export function buildSessionsCsv(daysMap: Record<string, FishingDayDoc>): string
 }
 
 export function formatFishingReportMarkdown({
-  accountLabel, selectedDay, dayDoc, totals,
-}: { accountLabel: string; selectedDay: string; dayDoc?: FishingDayDoc; totals?: FishingTotals }): string {
+  accountLabel, selectedDay, dayDoc, totals, dayRarity,
+}: {
+  accountLabel: string;
+  selectedDay: string;
+  dayDoc?: FishingDayDoc;
+  totals?: FishingTotals;
+  dayRarity?: { gold: number; purple: number };
+}): string {
   const ds = dayDoc?.summary;
   const dayCatches = ds?.catches ?? 0;
   const dayCph = calcRate(dayCatches, ds?.duration_secs ?? 0);
   const progress = buildSpeciesCatalogProgress(totals?.fish);
+  const resolvedDayRarity = dayRarity ?? (() => {
+    if (!dayDoc) return { gold: 0, purple: 0 };
+    const known = Object.fromEntries(
+      Object.entries(totals?.fish ?? {})
+        .filter(([, info]) => info?.rarity === 'gold' || info?.rarity === 'purple')
+        .map(([n, info]) => [n, info.rarity!]),
+    );
+    const mergedHint = dayDoc.fish_rarity ? { ...known, ...dayDoc.fish_rarity } : known;
+    const fromNames = countFishMapByRarity(dayDoc.fish, mergedHint);
+    return {
+      gold: Math.max(fromNames.gold, ds?.gold_rarity_catches ?? 0),
+      purple: Math.max(fromNames.purple, ds?.purple_catches ?? 0),
+    };
+  })();
   const lines = [
     `### MaaPetit 渔获战报（${accountLabel} · ${selectedDay}）`,
     `- **当日战绩**：钓获 ${dayCatches} 条 / 抛竿 ${ds?.casts ?? 0} 次 · 耗时 ${Math.round((ds?.duration_secs ?? 0) / 60)} 分钟${dayCph > 0 ? `（${dayCph} 条/时）` : ''}`,
-    `- **当日稀有**：金色 ${ds?.gold_rarity_catches ?? 0} · 紫色 ${ds?.purple_catches ?? 0} · 焕彩 ${ds?.radiant_catches ?? 0}`,
+    `- **当日稀有**：金色 ${resolvedDayRarity.gold} · 紫色 ${resolvedDayRarity.purple} · 焕彩 ${ds?.radiant_catches ?? 0}`,
     `- **全周期累计**：共 ${totals?.total_catches ?? 0} 条（${totals?.active_days ?? 0} 活跃天 · ${((totals?.total_duration_secs ?? 0) / 3600).toFixed(1)} 小时）· 鱼典已解锁 ${progress.discoveredTotal}/${progress.catalogTotal}（${progress.overallPct}%）`,
   ];
   const topFish = Object.entries(dayDoc?.fish ?? {}).filter(([, q]) => q > 0).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN')).slice(0, 6);

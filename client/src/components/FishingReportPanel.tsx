@@ -527,7 +527,13 @@ export function FishingReportPanel({
   };
 
   const handleCopyMarkdown = async () => {
-    const text = formatFishingReportMarkdown({ accountLabel, selectedDay, dayDoc: selectedDoc, totals: data?.stats?.totals });
+    const text = formatFishingReportMarkdown({
+      accountLabel,
+      selectedDay,
+      dayDoc: selectedDoc,
+      totals: data?.stats?.totals,
+      dayRarity: selectedDayRarityCounts,
+    });
     try {
       await navigator.clipboard.writeText(text);
       toast.success('已复制当日 Markdown 渔获战报');

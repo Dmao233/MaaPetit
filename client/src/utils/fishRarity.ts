@@ -305,6 +305,11 @@ export function normalizeFishLookupName(name: string): string {
   return OCR_FISH_ALIASES[simplified] ?? simplified;
 }
 
+export function isCatalogFishName(name: string): boolean {
+  const key = normalizeFishLookupName(name);
+  return GOLD_FISH_NAMES.has(key) || PURPLE_FISH_NAMES.has(key) || NORMAL_FISH_NAMES.has(key);
+}
+
 export function getFishRarity(name: string, recordedRarity?: string | null): FishRarity {
   const key = normalizeFishLookupName(name);
   if (GOLD_FISH_NAMES.has(key)) return 'gold';
