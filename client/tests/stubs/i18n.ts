@@ -9,4 +9,5 @@ const i18n = {
 
 export default i18n;
 export const getInterfaceLangKey = (): string => 'zh-CN';
-export const setLanguage = async (_lang: string): Promise<void> => {};
+export const setLanguage = async (_lang: string): Promise<boolean> => true;
+export const whenLanguageSettled = async (): Promise<void> => {};

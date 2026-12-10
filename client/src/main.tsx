@@ -16,4 +16,16 @@ const renderApp = () => {
   );
 };
 
-void i18nReady.finally(renderApp);
+const I18N_READY_TIMEOUT_MS = 3000;
+
+let timeoutId: ReturnType<typeof setTimeout> | undefined;
+const timeoutFallback = new Promise<void>((resolve) => {
+  timeoutId = setTimeout(resolve, I18N_READY_TIMEOUT_MS);
+});
+
+void Promise.race([i18nReady, timeoutFallback]).finally(() => {
+  if (timeoutId !== undefined) {
+    clearTimeout(timeoutId);
+  }
+  renderApp();
+});

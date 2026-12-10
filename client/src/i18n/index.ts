@@ -32,6 +32,7 @@ const LOCALE_LOADERS: Record<
 
 const inFlightLoads = new Map<SupportedLanguage, Promise<void>>();
 let languageSwitchSeq = 0;
+let lastApplyPromise: Promise<boolean> = Promise.resolve(true);
 
 /** 获取所有支持的语言列表 */
 export const getSupportedLanguages = (): SupportedLanguage[] => {
@@ -130,30 +131,51 @@ i18n.use(initReactI18next).init({
   },
 });
 
-const applyLanguage = async (resolved: SupportedLanguage): Promise<void> => {
+const applyLanguage = (
+  resolved: SupportedLanguage,
+  persistPref?: LanguagePreference,
+): Promise<boolean> => {
   const seq = ++languageSwitchSeq;
-  try {
-    await ensureLanguageLoaded(resolved);
-    if (seq !== languageSwitchSeq) return;
-    await i18n.changeLanguage(resolved);
-  } catch {
-    // Keep fallback bundle active if dynamic locale chunk fails to load.
+  const task = (async (): Promise<boolean> => {
+    try {
+      await ensureLanguageLoaded(resolved);
+      if (seq !== languageSwitchSeq) return true;
+      await i18n.changeLanguage(resolved);
+      if (seq !== languageSwitchSeq) return true;
+      if (persistPref !== undefined && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem('mxu-language', persistPref);
+        } catch {
+          // Ignore storage quota / privacy mode failures.
+        }
+      }
+      return true;
+    } catch (err) {
+      console.warn('[i18n] failed to load locale', resolved, err);
+      return seq !== languageSwitchSeq;
+    }
+  })();
+  lastApplyPromise = task;
+  return task;
+};
+
+/** 等待最近一次语言切换请求完成（无论成功或回退） */
+export const whenLanguageSettled = async (): Promise<void> => {
+  while (true) {
+    const current = lastApplyPromise;
+    await current;
+    if (current === lastApplyPromise) return;
   }
 };
 
 /** 首屏语言就绪 Promise（默认中文立即就绪，其他语言按需加载对应单包） */
 export const i18nReady: Promise<void> =
-  initialLanguage === DEFAULT_BUNDLED_LANGUAGE ? Promise.resolve() : applyLanguage(initialLanguage);
+  initialLanguage === DEFAULT_BUNDLED_LANGUAGE
+    ? Promise.resolve()
+    : applyLanguage(initialLanguage).then(() => undefined);
 
-export const setLanguage = (pref: LanguagePreference): Promise<void> => {
-  if (typeof localStorage !== 'undefined') {
-    try {
-      localStorage.setItem('mxu-language', pref);
-    } catch {
-      // Ignore storage quota / privacy mode failures.
-    }
-  }
-  return applyLanguage(resolveLanguagePreference(pref));
+export const setLanguage = (pref: LanguagePreference): Promise<boolean> => {
+  return applyLanguage(resolveLanguagePreference(pref), pref);
 };
 
 export default i18n;

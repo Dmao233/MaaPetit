@@ -438,7 +438,7 @@ export const useAppStore = create<AppState>()(
       if (!isTauri()) patchWebUIAppearance({ accentColor: accent });
     },
     setLanguage: (lang) => {
-      setI18nLanguage(lang);
+      const prevLanguage = get().language;
       const langKey = getInterfaceLangKey(lang);
       set((state) => ({
         language: lang,
@@ -450,6 +450,23 @@ export const useAppStore = create<AppState>()(
         ),
       }));
       if (!isTauri()) patchWebUIAppearance({ language: lang });
+
+      void setI18nLanguage(lang).then((ok) => {
+        if (ok !== false) return;
+        loggers.app.warn('切换界面语言失败，已恢复先前语言:', { target: lang, prevLanguage });
+        if (get().language !== lang) return;
+        const prevLangKey = getInterfaceLangKey(prevLanguage);
+        set((state) => ({
+          language: prevLanguage,
+          instances: syncPresetInstanceNames(
+            state.instances,
+            state.projectInterface,
+            state.interfaceTranslations,
+            prevLangKey,
+          ),
+        }));
+        if (!isTauri()) patchWebUIAppearance({ language: prevLanguage });
+      });
     },
     setBackgroundImage: (path) => {
       set({ backgroundImage: path });
