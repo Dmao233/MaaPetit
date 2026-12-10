@@ -165,17 +165,32 @@ export function WorkbenchModalFrame<T extends string>({
 }
 
 export function WorkbenchPanel({
-  title, icon: Icon, headerRight, tone = 'default', className, children,
+  title, icon: Icon, headerRight, tone = 'default', layout = 'stack', spacing = 'sm', padding = 'sm', className, children,
 }: {
   title?: ReactNode;
   icon?: LucideIcon;
   headerRight?: ReactNode;
   tone?: 'default' | 'accent';
+  layout?: 'stack' | 'row';
+  spacing?: 'sm' | 'md';
+  padding?: 'sm' | 'md';
   className?: string;
   children: ReactNode;
 }) {
   return (
-    <div className={clsx('min-w-0 rounded-2xl border p-4 space-y-3.5', tone === 'accent' ? 'border-accent/35 bg-accent/8' : 'border-border bg-bg-primary', className)}>
+    <div
+      className={clsx(
+        'min-w-0 rounded-2xl border',
+        padding === 'md' ? 'p-5' : 'p-4',
+        layout === 'row'
+          ? 'flex flex-wrap items-center justify-between gap-3'
+          : spacing === 'md'
+            ? 'space-y-4'
+            : 'space-y-3.5',
+        tone === 'accent' ? 'border-accent/35 bg-accent/8' : 'border-border bg-bg-primary',
+        className,
+      )}
+    >
       {(title || headerRight) && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -191,11 +206,12 @@ export function WorkbenchPanel({
 }
 
 export function WorkbenchActionButton({
-  onClick, icon: Icon, tone = 'neutral', disabled, title, className, children,
+  onClick, icon: Icon, tone = 'neutral', rounded = 'lg', disabled, title, className, children,
 }: {
   onClick: () => void;
   icon?: LucideIcon;
   tone?: 'neutral' | 'accent' | 'danger';
+  rounded?: 'lg' | 'xl';
   disabled?: boolean;
   title?: string;
   className?: string;
@@ -208,8 +224,9 @@ export function WorkbenchActionButton({
       disabled={disabled}
       title={title}
       className={clsx(
-        'inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-40',
-        tone === 'accent' && 'border-accent/40 bg-accent/12 text-text-primary hover:bg-accent/20',
+        'inline-flex shrink-0 items-center gap-1.5 border px-2.5 py-1.5 text-xs transition-colors disabled:opacity-40',
+        rounded === 'xl' ? 'rounded-xl' : 'rounded-lg',
+        tone === 'accent' && 'border-accent/40 bg-accent/12 font-semibold text-text-primary hover:bg-accent/20',
         tone === 'neutral' && 'border-border bg-bg-secondary font-medium text-text-secondary hover:bg-bg-hover hover:text-text-primary',
         tone === 'danger' && 'border-border bg-bg-secondary font-medium text-text-secondary hover:border-error/40 hover:bg-error/10 hover:underline',
         className,
@@ -400,9 +417,10 @@ export function WorkbenchStatTile({
 }
 
 export function WorkbenchNotice({
-  tone = 'info', icon: CustomIcon, children, className,
+  tone = 'info', size = 'sm', icon: CustomIcon, children, className,
 }: {
   tone?: 'info' | 'warning' | 'error' | 'success' | 'accent';
+  size?: 'sm' | 'md';
   icon?: LucideIcon;
   children: ReactNode;
   className?: string;
@@ -411,7 +429,8 @@ export function WorkbenchNotice({
   return (
     <div
       className={clsx(
-        'flex items-start gap-2 rounded-xl border px-3 py-2 text-xs leading-relaxed text-text-primary',
+        'flex items-start gap-2 rounded-xl border leading-relaxed text-text-primary',
+        size === 'md' ? 'p-4 text-sm' : 'px-3 py-2 text-xs',
         tone === 'info' && 'border-border/80 bg-bg-secondary/75 text-text-secondary',
         tone === 'warning' && 'border-warning/35 bg-warning/10',
         tone === 'error' && 'border-error/35 bg-error/10',
@@ -420,7 +439,7 @@ export function WorkbenchNotice({
         className,
       )}
     >
-      <Icon className={clsx('mt-0.5 h-4 w-4 shrink-0', tone === 'info' && 'text-accent')} />
+      <Icon className={clsx('mt-0.5 shrink-0', size === 'md' ? 'h-5 w-5' : 'h-4 w-4', tone === 'info' && 'text-accent')} />
       <div className="min-w-0 flex-1">{children}</div>
     </div>
   );
@@ -450,7 +469,7 @@ export function WorkbenchStepper({
 }
 
 export function WorkbenchNumberInput({
-  value, min, max, onDraftChange, onCommit, ariaLabel, className,
+  value, min, max, onDraftChange, onCommit, ariaLabel, width = 'sm', className,
 }: {
   value: number;
   min: number;
@@ -458,6 +477,7 @@ export function WorkbenchNumberInput({
   onDraftChange?: (next: number) => void;
   onCommit: (next: number) => void;
   ariaLabel: string;
+  width?: 'sm' | 'md';
   className?: string;
 }) {
   const [draft, setDraft] = useState(() => String(value));
@@ -488,7 +508,7 @@ export function WorkbenchNumberInput({
       }}
       onBlur={() => commit(draft)}
       onKeyDown={(e) => { if (e.key === 'Enter') { commit(draft); e.currentTarget.blur(); } }}
-      className={clsx('w-14 rounded-md border border-border bg-bg-secondary px-1.5 py-0.5 text-right font-mono text-xs font-bold text-text-primary tabular-nums focus:border-accent focus:outline-none', className)}
+      className={clsx(width === 'md' ? 'w-16' : 'w-14', 'rounded-md border border-border bg-bg-secondary px-1.5 py-0.5 text-right font-mono text-xs font-bold text-text-primary tabular-nums focus:border-accent focus:outline-none', className)}
     />
   );
 }

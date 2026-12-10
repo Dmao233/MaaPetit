@@ -361,6 +361,8 @@ export function FlowerWorkbenchModal({ open, onClose, initialTarget = null, onJu
     />
   );
 
+  if (!open) return null;
+
   return (
     <WorkbenchModalFrame
       open={open}
@@ -703,7 +705,7 @@ export function FlowerWorkbenchModal({ open, onClose, initialTarget = null, onJu
                   )}
                 </WorkbenchPanel>
 
-                <WorkbenchPanel className="select-none p-4 sm:p-5">
+                <WorkbenchPanel className="select-none sm:p-5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-text-secondary">
                     <span>{spaceMode === 'unbounded' || boundaryMode === 'open_grass' ? t('flowerWorkbench.boundaryOpenHint') : t('flowerWorkbench.boundaryWalledHint')}</span>
                     <div className="flex items-center gap-2">
@@ -947,7 +949,7 @@ export function FlowerWorkbenchModal({ open, onClose, initialTarget = null, onJu
                       effectiveQuantityMode !== 'unlimited' && (
                         <label className="inline-flex items-center gap-1.5 text-xs text-text-secondary" title={t('flowerWorkbench.quantityLimitHint', { min: MIN_MAX_FLOWER_COUNT, max: MAX_MAX_FLOWER_COUNT })}>
                           <span className="font-medium">{t('flowerWorkbench.quantityLimitLabel')}</span>
-                          <WorkbenchNumberInput value={maxFlowerCount} min={MIN_MAX_FLOWER_COUNT} max={MAX_MAX_FLOWER_COUNT} ariaLabel={t('flowerWorkbench.quantityLimitLabel')} onDraftChange={setMaxFlowerCount} onCommit={handleCommitMaxFlowerCount} className="w-16" />
+                          <WorkbenchNumberInput value={maxFlowerCount} min={MIN_MAX_FLOWER_COUNT} max={MAX_MAX_FLOWER_COUNT} ariaLabel={t('flowerWorkbench.quantityLimitLabel')} onDraftChange={setMaxFlowerCount} onCommit={handleCommitMaxFlowerCount} width="md" />
                           {unitShort && <span>{unitShort}</span>}
                         </label>
                       )

@@ -211,6 +211,8 @@ export function CropWorkbenchModal({
   const primaryTag = selectedMutant?.colorTags[0] ?? '变异红';
   const primaryTagMeta = getColorTagInfo(primaryTag);
 
+  if (!open) return null;
+
   return (
     <WorkbenchModalFrame
       open={open}
@@ -544,7 +546,7 @@ export function CropWorkbenchModal({
 
           {tab === 'fertilizer' && (
             <div className="space-y-4">
-              <WorkbenchPanel className="flex flex-wrap items-center justify-between gap-3 space-y-0">
+              <WorkbenchPanel layout="row">
                 <div className="flex flex-wrap items-center gap-3 text-xs">
                   <label className="flex items-center gap-2">
                     <span className="font-semibold text-text-primary">{t('cropWorkbench.plantingLevelLabel')}</span>
@@ -733,7 +735,7 @@ export function CropWorkbenchModal({
 
           {tab === 'market' && (
             <div className="space-y-4">
-              <WorkbenchPanel className="flex flex-wrap items-center justify-between gap-3 space-y-0">
+              <WorkbenchPanel layout="row">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <Clock className="h-5 w-5 text-accent" />
                   <span className="text-sm font-bold text-text-primary">{t('cropWorkbench.marketWindowLabel')}：{marketWindow.label}</span>
@@ -747,7 +749,7 @@ export function CropWorkbenchModal({
               </WorkbenchPanel>
 
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-                <WorkbenchPanel className="space-y-4 p-5 lg:col-span-6">
+                <WorkbenchPanel spacing="md" padding="md" className="lg:col-span-6">
                   <div className="space-y-2">
                     <span className="text-xs font-semibold text-text-secondary">{t('cropWorkbench.marketSelectCrop')}</span>
                     <WorkbenchPillGroup value={marketCrop.seedId} onChange={setMarketSeedId} options={marketCrops.map((crop) => ({ id: crop.seedId, label: crop.name }))} />
@@ -784,7 +786,7 @@ export function CropWorkbenchModal({
                 </WorkbenchPanel>
 
                 <div className="space-y-4 lg:col-span-6">
-                  <WorkbenchNotice tone={marketPlan.adviceTone === 'success' ? 'success' : marketPlan.adviceTone === 'warning' ? 'warning' : 'accent'} icon={Coins} className="p-4 text-sm font-medium">
+                  <WorkbenchNotice tone={marketPlan.adviceTone === 'success' ? 'success' : marketPlan.adviceTone === 'warning' ? 'warning' : 'accent'} icon={Coins} size="md" className="font-medium">
                     {isZh ? marketPlan.adviceZh : marketPlan.adviceEn}
                   </WorkbenchNotice>
                   <div className="grid grid-cols-2 gap-3">

@@ -331,6 +331,8 @@ export function CookingWorkbenchModal({ open, onClose, initialRecipeId, onJumpTo
     />
   );
 
+  if (!open) return null;
+
   return (
     <WorkbenchModalFrame
       open={open}
@@ -399,7 +401,7 @@ export function CookingWorkbenchModal({ open, onClose, initialRecipeId, onJumpTo
                     </button>
                   ))}
                   {hasActiveCatalogFilter && (
-                    <WorkbenchActionButton onClick={resetCatalogFilters} icon={RotateCcw} className="rounded-xl">
+                    <WorkbenchActionButton onClick={resetCatalogFilters} icon={RotateCcw} rounded="xl">
                       {t('cookingWorkbench.reset')}
                     </WorkbenchActionButton>
                   )}
