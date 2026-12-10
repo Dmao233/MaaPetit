@@ -46,6 +46,7 @@ type ConnectionStatusHandler = (connected: boolean) => void;
 // ============================================================================
 
 let ws: WebSocket | null = null;
+let detachCurrentSocket: (() => void) | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectDelay = 1000;
 let stopped = false;
@@ -65,6 +66,20 @@ let hasEverConnected = false;
 /** 是否发生过一次意外断连（供晚注册的订阅者恢复当前断连态） */
 let hasUnexpectedDisconnect = false;
 
+function safeInvokeHandlers<Args extends unknown[]>(
+  handlers: Set<(...args: Args) => void>,
+  eventLabel: string,
+  ...args: Args
+): void {
+  for (const handler of [...handlers]) {
+    try {
+      handler(...args);
+    } catch (error) {
+      log.error(`WebSocket 订阅回调异常 (${eventLabel}):`, error);
+    }
+  }
+}
+
 function notifyConnectionStatus(connected: boolean, force = false) {
   const changed = connected !== currentlyConnected;
   currentlyConnected = connected;
@@ -73,7 +88,7 @@ function notifyConnectionStatus(connected: boolean, force = false) {
     hasUnexpectedDisconnect = false;
   }
   if (!changed && !force) return;
-  connectionStatusHandlers.forEach((h) => h(connected));
+  safeInvokeHandlers(connectionStatusHandlers, 'connection-status', connected);
 }
 
 // ============================================================================
@@ -127,7 +142,8 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(reconnectDelay * 2, 30000);
 }
 
-function onOpen() {
+function onOpen(socket: WebSocket) {
+  if (socket !== ws) return;
   log.info('WebSocket 已连接');
   reconnectDelay = 1000;
 
@@ -140,7 +156,10 @@ function onOpen() {
   notifyConnectionStatus(true);
 }
 
-function onClose(event: CloseEvent) {
+function onClose(socket: WebSocket, event: CloseEvent) {
+  if (socket !== ws) return;
+  detachCurrentSocket?.();
+  detachCurrentSocket = null;
   ws = null;
   currentlyConnected = false;
   if (!stopped) {
@@ -152,12 +171,14 @@ function onClose(event: CloseEvent) {
   }
 }
 
-function onError() {
+function onError(socket: WebSocket) {
+  if (socket !== ws) return;
   // 错误通常紧接着 onClose，不需要额外处理
   log.debug('WebSocket 发生错误');
 }
 
-function onMessage(event: MessageEvent) {
+function onMessage(socket: WebSocket, event: MessageEvent) {
+  if (socket !== ws) return;
   let msg: WsMessage;
   try {
     msg = JSON.parse(event.data as string) as WsMessage;
@@ -168,18 +189,32 @@ function onMessage(event: MessageEvent) {
 
   switch (msg.type) {
     case 'maa-callback':
-      maaCallbackHandlers.forEach((h) => h(msg.payload.message, msg.payload.details));
+      safeInvokeHandlers(
+        maaCallbackHandlers,
+        'maa-callback',
+        msg.payload.message,
+        msg.payload.details,
+      );
       break;
     case 'maa-agent-output':
-      agentOutputHandlers.forEach((h) =>
-        h(msg.payload.instance_id, msg.payload.stream, msg.payload.line),
+      safeInvokeHandlers(
+        agentOutputHandlers,
+        'maa-agent-output',
+        msg.payload.instance_id,
+        msg.payload.stream,
+        msg.payload.line,
       );
       break;
     case 'config-changed':
-      configChangedHandlers.forEach((h) => h());
+      safeInvokeHandlers(configChangedHandlers, 'config-changed');
       break;
     case 'state-changed':
-      stateChangedHandlers.forEach((h) => h(msg.payload.instance_id, msg.payload.kind));
+      safeInvokeHandlers(
+        stateChangedHandlers,
+        'state-changed',
+        msg.payload.instance_id,
+        msg.payload.kind,
+      );
       break;
     default:
       log.debug('收到未知 WS 消息类型:', (msg as { type: string }).type);
@@ -196,15 +231,34 @@ export function connect(): void {
     return;
   }
 
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+
+  detachCurrentSocket?.();
+  detachCurrentSocket = null;
+
   stopped = false;
   const url = getWsUrl();
   log.info('连接 WebSocket:', url);
 
-  ws = new WebSocket(url);
-  ws.addEventListener('open', onOpen);
-  ws.addEventListener('close', onClose);
-  ws.addEventListener('error', onError);
-  ws.addEventListener('message', onMessage);
+  const socket = new WebSocket(url);
+  ws = socket;
+  const handleOpen = () => onOpen(socket);
+  const handleClose = (event: CloseEvent) => onClose(socket, event);
+  const handleError = () => onError(socket);
+  const handleMessage = (event: MessageEvent) => onMessage(socket, event);
+  socket.addEventListener('open', handleOpen);
+  socket.addEventListener('close', handleClose);
+  socket.addEventListener('error', handleError);
+  socket.addEventListener('message', handleMessage);
+  detachCurrentSocket = () => {
+    socket.removeEventListener('open', handleOpen);
+    socket.removeEventListener('close', handleClose);
+    socket.removeEventListener('error', handleError);
+    socket.removeEventListener('message', handleMessage);
+  };
 }
 
 /** 主动断开并停止自动重连 */
@@ -216,9 +270,12 @@ export function disconnect(): void {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  detachCurrentSocket?.();
+  detachCurrentSocket = null;
   if (ws) {
-    ws.close();
+    const stale = ws;
     ws = null;
+    stale.close();
   }
 }
 
@@ -259,7 +316,11 @@ export function onStateChanged(handler: StateChangedHandler): () => void {
 export function onConnectionStatus(handler: ConnectionStatusHandler): () => void {
   connectionStatusHandlers.add(handler);
   if (currentlyConnected || hasUnexpectedDisconnect) {
-    handler(currentlyConnected);
+    try {
+      handler(currentlyConnected);
+    } catch (error) {
+      log.error('WebSocket 初始连接状态回调异常:', error);
+    }
   }
   return () => connectionStatusHandlers.delete(handler);
 }

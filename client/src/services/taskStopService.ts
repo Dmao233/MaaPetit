@@ -34,7 +34,12 @@ async function waitForTaskStop(instanceId: string) {
   let lastPost = start;
 
   while (Date.now() - start < STOP_TIMEOUT_MS) {
-    const running = await maaService.isRunning(instanceId);
+    let running = true;
+    try {
+      running = await maaService.isRunning(instanceId);
+    } catch (error) {
+      log.warn(`[task-stop#${instanceId}] 查询任务运行状态失败，稍后重试:`, error);
+    }
     if (!running) {
       return true;
     }
@@ -71,32 +76,42 @@ export async function stopInstanceTasks(instanceId: string): Promise<boolean> {
   const stopPromise = (async () => {
     log.info(`[task-stop#${instanceId}] 停止任务`);
     manualStopRequests.add(instanceId);
+    let stoppedConfirmed = false;
 
     try {
-      await maaService.stopTask(instanceId);
-    } catch (error) {
-      const stillRunning = await maaService.isRunning(instanceId).catch(() => false);
-      if (stillRunning) {
-        manualStopRequests.delete(instanceId);
-        throw error;
+      try {
+        await maaService.stopTask(instanceId);
+      } catch (error) {
+        const stillRunning = await maaService.isRunning(instanceId).catch(() => false);
+        if (stillRunning) {
+          throw error;
+        }
+        log.info(`[task-stop#${instanceId}] Tasker 已停止，跳过首次 stop 错误`);
       }
-      log.info(`[task-stop#${instanceId}] Tasker 已停止，跳过首次 stop 错误`);
-    }
 
-    const stopped = await waitForTaskStop(instanceId);
-    if (!stopped) {
-      log.warn(`[task-stop#${instanceId}] 等待任务停止超时，保留运行状态`);
-      manualStopRequests.delete(instanceId);
-      return false;
-    }
+      const stopped = await waitForTaskStop(instanceId);
+      if (!stopped) {
+        log.warn(`[task-stop#${instanceId}] 等待任务停止超时，保留运行状态`);
+        return false;
+      }
 
-    const agentConfigs = normalizeAgentConfigs(useAppStore.getState().projectInterface?.agent);
-    if (agentConfigs && agentConfigs.length > 0) {
-      await maaService.stopAgent(instanceId);
-    }
+      stoppedConfirmed = true;
+      const agentConfigs = normalizeAgentConfigs(useAppStore.getState().projectInterface?.agent);
+      if (agentConfigs && agentConfigs.length > 0) {
+        try {
+          await maaService.stopAgent(instanceId);
+        } catch (error) {
+          log.warn(`[task-stop#${instanceId}] 停止 Agent 进程失败，继续清理运行状态:`, error);
+        }
+      }
 
-    cleanupTaskState(instanceId);
-    return true;
+      cleanupTaskState(instanceId);
+      return true;
+    } finally {
+      if (!stoppedConfirmed) {
+        manualStopRequests.delete(instanceId);
+      }
+    }
   })().finally(() => {
     stopPromises.delete(instanceId);
   });
