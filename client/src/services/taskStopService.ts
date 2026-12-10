@@ -29,6 +29,17 @@ export function clearManualStopRequested(instanceId: string): void {
   manualStopRequests.delete(instanceId);
 }
 
+async function queryRunning(instanceId: string): Promise<boolean> {
+  if (isTauri()) {
+    return maaService.isRunning(instanceId);
+  }
+  const all = await maaService.getAllStates();
+  if (!all) {
+    throw new Error('无法获取实例状态');
+  }
+  return all.instances[instanceId]?.isRunning ?? false;
+}
+
 async function waitForTaskStop(instanceId: string) {
   const start = Date.now();
   let lastPost = start;
@@ -36,7 +47,7 @@ async function waitForTaskStop(instanceId: string) {
   while (Date.now() - start < STOP_TIMEOUT_MS) {
     let running = true;
     try {
-      running = await maaService.isRunning(instanceId);
+      running = await queryRunning(instanceId);
     } catch (error) {
       log.warn(`[task-stop#${instanceId}] 查询任务运行状态失败，稍后重试:`, error);
     }
@@ -82,7 +93,7 @@ export async function stopInstanceTasks(instanceId: string): Promise<boolean> {
       try {
         await maaService.stopTask(instanceId);
       } catch (error) {
-        const stillRunning = await maaService.isRunning(instanceId).catch(() => false);
+        const stillRunning = await queryRunning(instanceId).catch(() => true);
         if (stillRunning) {
           throw error;
         }

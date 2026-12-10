@@ -72,6 +72,7 @@ function safeInvokeHandlers<Args extends unknown[]>(
   ...args: Args
 ): void {
   for (const handler of [...handlers]) {
+    if (!handlers.has(handler)) continue;
     try {
       handler(...args);
     } catch (error) {
@@ -234,6 +235,10 @@ export function connect(): void {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+
+  if (ws && ws.readyState === WebSocket.CLOSING) {
+    currentlyConnected = false;
   }
 
   detachCurrentSocket?.();

@@ -98,6 +98,7 @@ describe('wsService', () => {
     const secondSocket = MockWebSocket.instances[1];
     secondSocket.emitOpen();
     expect(wsService.isConnected()).toBe(true);
+    expect(window.location.reload).toHaveBeenCalledTimes(1);
 
     // Delayed close and stray message from the superseded socket must not affect the active socket.
     firstSocket.emitClose(1000);
@@ -160,5 +161,112 @@ describe('wsService', () => {
     unsubGoodCb();
     unsubBadStatus();
     unsubGoodStatus();
+  });
+
+  it('does not invoke a listener that was unsubscribed by an earlier listener during dispatch', async () => {
+    const wsService = await import('@/services/wsService');
+    const calls: string[] = [];
+
+    let unsubSecond: (() => void) | null = null;
+    const unsubFirst = wsService.onMaaCallback(() => {
+      calls.push('first');
+      unsubSecond?.();
+    });
+    unsubSecond = wsService.onMaaCallback(() => {
+      calls.push('second');
+    });
+    const unsubThird = wsService.onMaaCallback(() => {
+      calls.push('third');
+    });
+
+    wsService.connect();
+    const socket = MockWebSocket.instances[0];
+    socket.emitOpen();
+    socket.emitMessage({
+      type: 'maa-callback',
+      payload: { message: 'Task.Starting', details: '{}' },
+    });
+
+    expect(calls).toEqual(['first', 'third']);
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    unsubFirst();
+    unsubSecond();
+    unsubThird();
+  });
+
+  it('triggers reload recovery and ignores stale events when replacing a CLOSING socket', async () => {
+    const wsService = await import('@/services/wsService');
+    const stateEvents: string[] = [];
+    const unsubState = wsService.onStateChanged((id, kind) => stateEvents.push(`${id}:${kind}`));
+
+    wsService.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const firstSocket = MockWebSocket.instances[0];
+    firstSocket.emitOpen();
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    // Old socket enters CLOSING without having emitted close yet.
+    firstSocket.close();
+    wsService.connect();
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const secondSocket = MockWebSocket.instances[1];
+
+    // Stale close/message on the replaced CLOSING socket must be ignored.
+    firstSocket.emitClose(1006);
+    firstSocket.emitMessage({
+      type: 'state-changed',
+      payload: { instance_id: 'stale-closing', kind: 'status' },
+    });
+    expect(stateEvents).toEqual([]);
+
+    // Opening the replacement socket must go through reload recovery rather than silently swapping.
+    secondSocket.emitOpen();
+    expect(window.location.reload).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(5000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    unsubState();
+  });
+
+  it('reconnects after an unexpected disconnect and reloads when the replacement socket opens', async () => {
+    const wsService = await import('@/services/wsService');
+    const statuses: boolean[] = [];
+    const stateEvents: string[] = [];
+    const unsubStatus = wsService.onConnectionStatus((connected) => statuses.push(connected));
+    const unsubState = wsService.onStateChanged((id, kind) => stateEvents.push(`${id}:${kind}`));
+
+    wsService.connect();
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const firstSocket = MockWebSocket.instances[0];
+    firstSocket.emitOpen();
+    expect(statuses).toEqual([true]);
+    expect(window.location.reload).not.toHaveBeenCalled();
+
+    // Unexpected close triggers disconnect status and schedules reconnect.
+    firstSocket.emitClose(1006);
+    expect(statuses).toEqual([true, false]);
+    expect(wsService.isConnected()).toBe(false);
+
+    vi.advanceTimersByTime(1000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+    const secondSocket = MockWebSocket.instances[1];
+
+    // Stray message from the closed socket must be ignored.
+    firstSocket.emitMessage({
+      type: 'state-changed',
+      payload: { instance_id: 'stale-after-drop', kind: 'status' },
+    });
+    expect(stateEvents).toEqual([]);
+
+    secondSocket.emitOpen();
+    expect(window.location.reload).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(5000);
+    expect(MockWebSocket.instances).toHaveLength(2);
+
+    unsubStatus();
+    unsubState();
   });
 });
