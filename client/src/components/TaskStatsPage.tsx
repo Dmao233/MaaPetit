@@ -37,6 +37,7 @@ import {
   type FishRarity,
 } from '@/utils/fishRarity';
 import { Segmented } from './ui/FeaturePage';
+import { DailyProgressSummaryCard } from './DailyProgressSummaryCard';
 
 const MODE_ORDER: readonly FishingMode[] = ['coastal', 'bazaar_bridge', 'spot', 'assist'];
 type SpeciesRarityFilter = 'all' | 'rare' | 'gold' | 'purple' | 'radiant';
@@ -292,6 +293,9 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
       {/* 主滚动区域 */}
       <div className="flex-1 overflow-y-auto p-6">
+        <div className="mx-auto mb-4 max-w-5xl">
+          <DailyProgressSummaryCard liveActive={liveActive} />
+        </div>
         {activeTab === 'daily' ? (
           <div className="mx-auto max-w-5xl">
             <FishingReportPanel
