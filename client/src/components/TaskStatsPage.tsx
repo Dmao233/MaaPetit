@@ -51,6 +51,7 @@ function companionDays(firstIso?: string | null, activeDaysCount = 0): number {
 }
 
 export function TaskStatsPage({ onClose }: { onClose: () => void }) {
+  const devMode = useAppStore((state) => state.devMode);
   const anyTaskRunning = useAppStore((state) => state.instances.some((inst) => inst.isRunning));
   const assistRunning = useExplorationStore((state) => state.enabled && state.status === 'running');
   const liveActive = anyTaskRunning || assistRunning;
@@ -293,9 +294,11 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
       {/* 主滚动区域 */}
       <div className="flex-1 overflow-y-auto p-6">
-        <div className="mx-auto mb-4 max-w-5xl">
-          <DailyProgressSummaryCard liveActive={liveActive} />
-        </div>
+        {devMode && (
+          <div className="mx-auto mb-4 max-w-5xl">
+            <DailyProgressSummaryCard liveActive={liveActive} />
+          </div>
+        )}
         {activeTab === 'daily' ? (
           <div className="mx-auto max-w-5xl">
             <FishingReportPanel

@@ -1,7 +1,10 @@
 import { petitDailyProgress, petitServerDayKey, type AccountView } from '@/stores/accountStateStore';
 
 export type DailyModuleTier = 'T0' | 'T1' | 'T2' | 'custom';
-export type DailyModuleStatus = 'done' | 'failed' | 'pending';
+export type DailyModuleStatus = 'done' | 'failed' | 'unrecorded';
+
+const PETIT_SERVER_OFFSET_MS = 8 * 60 * 60 * 1000;
+const WALL_CLOCK_RE = /(?:T|\s)(\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?(?:([+-]\d{2}:?\d{2})|(Z))?$/i;
 
 /** Mirrors `DEFAULT_MODULE_ORDER` in `agent/daily/modules.py`. */
 export const DAILY_MODULE_CATALOG = [
@@ -36,19 +39,45 @@ export interface DailyProgressItem {
 
 export interface DailyProgressSummary {
   dayKey: string;
-  accountUid: string | null;
   totalCount: number;
+  recordedCount: number;
   doneCount: number;
   failedCount: number;
-  pendingCount: number;
-  completionPct: number;
+  unrecordedCount: number;
   hasAnyRecord: boolean;
   lastUpdatedAt: string | null;
   items: DailyProgressItem[];
 }
 
-const toStatus = (outcome?: string): DailyModuleStatus =>
-  outcome === 'done' ? 'done' : outcome === 'failed' ? 'failed' : 'pending';
+const asString = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+const asNonEmptyString = (value: unknown): string | null =>
+  typeof value === 'string' && value.length > 0 ? value : null;
+
+const toStatus = (outcome?: unknown): DailyModuleStatus =>
+  outcome === 'done' ? 'done' : outcome === 'failed' ? 'failed' : 'unrecorded';
+
+/** Format a recorded ISO timestamp as wall-clock HH:MM independent of host timezone. */
+export function formatRecordedClockTime(iso: string | null | undefined): string {
+  if (typeof iso !== 'string') return '';
+  const trimmed = iso.trim();
+  if (!trimmed) return '';
+  const match = WALL_CLOCK_RE.exec(trimmed);
+  if (match) {
+    const [, hh, mm, , utcZ] = match;
+    if (!utcZ) {
+      const hour = Number(hh);
+      const minute = Number(mm);
+      if (hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59) {
+        return `${hh}:${mm}`;
+      }
+    }
+  }
+  const parsed = Date.parse(trimmed);
+  if (!Number.isFinite(parsed)) return '';
+  const serverDate = new Date(parsed + PETIT_SERVER_OFFSET_MS);
+  return `${String(serverDate.getUTCHours()).padStart(2, '0')}:${String(serverDate.getUTCMinutes()).padStart(2, '0')}`;
+}
 
 export function buildDailyProgressSummary(data: AccountView | null, now = Date.now()): DailyProgressSummary {
   const dayKey = petitServerDayKey(now);
@@ -57,12 +86,26 @@ export function buildDailyProgressSummary(data: AccountView | null, now = Date.n
   const items: DailyProgressItem[] = DAILY_MODULE_CATALOG.map(([id, label, tier]) => {
     seen.add(id);
     const rec = recorded[id];
-    return { id, label, tier, status: toStatus(rec?.outcome), confirmedAt: rec?.confirmed_at || null, summary: rec?.summary || '' };
+    return {
+      id,
+      label,
+      tier,
+      status: toStatus(rec?.outcome),
+      confirmedAt: asNonEmptyString(rec?.confirmed_at),
+      summary: asString(rec?.summary),
+    };
   });
 
   for (const [id, rec] of Object.entries(recorded)) {
     if (!seen.has(id) && rec) {
-      items.push({ id, label: id, tier: 'custom', status: toStatus(rec.outcome), confirmedAt: rec.confirmed_at || null, summary: rec.summary || '' });
+      items.push({
+        id,
+        label: id,
+        tier: 'custom',
+        status: toStatus(rec.outcome),
+        confirmedAt: asNonEmptyString(rec.confirmed_at),
+        summary: asString(rec.summary),
+      });
     }
   }
 
@@ -83,14 +126,14 @@ export function buildDailyProgressSummary(data: AccountView | null, now = Date.n
   }
 
   const totalCount = items.length;
+  const recordedCount = doneCount + failedCount;
   return {
     dayKey,
-    accountUid: data?.uid ?? null,
     totalCount,
+    recordedCount,
     doneCount,
     failedCount,
-    pendingCount: Math.max(0, totalCount - doneCount - failedCount),
-    completionPct: totalCount > 0 ? Math.min(100, Math.round((doneCount / totalCount) * 100)) : 0,
+    unrecordedCount: Math.max(0, totalCount - recordedCount),
     hasAnyRecord: Object.keys(recorded).length > 0,
     lastUpdatedAt,
     items,
