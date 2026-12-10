@@ -143,6 +143,17 @@ const SLOTS: readonly Pick<TimeSlotSummary, 'id' | 'label' | 'rangeLabel'>[] = [
   { id: 'night', label: '深夜', rangeLabel: '00:00–06:00' },
 ];
 
+function extractSessionHour(startedAt?: string | null): number {
+  if (!startedAt) return Number.NaN;
+  const trimmed = startedAt.trim();
+  const wallClock = /^[^T]+T(\d{2}):\d{2}(?::\d{2}(?:\.\d+)?)?(?:[+-]\d{2}:?\d{2})?$/.exec(trimmed);
+  if (wallClock) {
+    const h = Number(wallClock[1]);
+    return h >= 0 && h <= 23 ? h : Number.NaN;
+  }
+  return new Date(trimmed).getHours();
+}
+
 export function buildFishingDiagnostics(
   daysMap: Record<string, FishingDayDoc>,
   modeFilter: 'all' | FishingMode = 'all',
@@ -167,7 +178,7 @@ export function buildFishingDiagnostics(
       totalEats += sess.eats ?? 0;
       totalDurationSecs += sess.duration_secs ?? 0;
 
-      const h = sess.started_at ? new Date(sess.started_at).getHours() : Number.NaN;
+      const h = extractSessionHour(sess.started_at);
       if (!Number.isNaN(h)) {
         const slot = timeSlots[h >= 6 && h < 12 ? 0 : h >= 12 && h < 18 ? 1 : h >= 18 ? 2 : 3];
         slot.sessions += 1;
