@@ -288,7 +288,7 @@ const OCR_FISH_ALIASES: Record<string, string> = {
   鰶鱼: '鳀鱼',
 };
 
-function normalizeFishLookupName(name: string): string {
+export function normalizeFishLookupName(name: string): string {
   const trimmed = name.trim();
   if (!trimmed) return '';
   if (
@@ -349,6 +349,13 @@ export function formatFishSelectOption(
   const compact = total >= 10000 ? `${(total / 10000).toFixed(1)}w` : total.toLocaleString('zh-CN');
   return `${prefix}${name}（累计 ${compact}）`;
 }
+
+export const FISH_CATALOG_COUNTS = {
+  gold: GOLD_FISH_NAMES.size,
+  purple: PURPLE_FISH_NAMES.size,
+  normal: NORMAL_FISH_NAMES.size,
+  total: GOLD_FISH_NAMES.size + PURPLE_FISH_NAMES.size + NORMAL_FISH_NAMES.size,
+} as const;
 
 export const FISH_RARITY_META: Record<
   Exclude<FishRarity, 'normal'>,

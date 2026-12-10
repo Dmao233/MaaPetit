@@ -1,10 +1,13 @@
 import { useMemo, useState } from 'react';
 import clsx from 'clsx';
+import { toast } from 'sonner';
 import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Download,
+  FileSpreadsheet,
   Filter,
   Fish,
   Flame,
@@ -13,6 +16,11 @@ import {
   Trash2,
 } from 'lucide-react';
 import { petitServerDayKey } from '@/stores/accountStateStore';
+import {
+  buildSessionsCsv,
+  formatFishingReportMarkdown,
+  resolveSelectedDayForMonth,
+} from '@/utils/fishingStatsAnalytics';
 import {
   countFishMapByRarity,
   FISH_RARITY_META,
@@ -311,6 +319,7 @@ export function FishingReportPanel({
   onRefresh,
   onClear,
   clearing,
+  accountLabel = '默认记录',
 }: {
   data: FishingStatsResponse | null;
   loading: boolean;
@@ -318,6 +327,7 @@ export function FishingReportPanel({
   onRefresh: () => void;
   onClear: () => Promise<void>;
   clearing: boolean;
+  accountLabel?: string;
 }) {
   const todayKey = petitServerDayKey();
   const daysMap = data?.stats?.days ?? {};
@@ -493,17 +503,49 @@ export function FishingReportPanel({
   const activeHoverVal = dayMetricValue(daysMap[activeHoverDay], metric, fishFilter, knownFishRarity);
   const activeHoverRarity = dayRarityCounts(daysMap[activeHoverDay], knownFishRarity);
 
-  const handleExportJson = () => {
-    if (!data?.stats) return;
-    const blob = new Blob([JSON.stringify(data.stats, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
+  const handleShiftMonth = (delta: number) => {
+    const nextMonth = shiftMonth(monthKey, delta);
+    setMonthKey(nextMonth);
+    setSelectedDay((prev) => resolveSelectedDayForMonth(nextMonth, prev, daysMap, todayKey));
+  };
+
+  const triggerDownload = (content: string, mime: string, filename: string) => {
+    const url = URL.createObjectURL(new Blob([content], { type: mime }));
     const a = document.createElement('a');
     a.href = url;
-    a.download = `maapetit-fishing-stats-${todayKey}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportJson = () => {
+    if (data?.stats) triggerDownload(JSON.stringify(data.stats, null, 2), 'application/json;charset=utf-8', `maapetit-fishing-stats-${todayKey}.json`);
+  };
+
+  const handleExportCsv = () => {
+    if (availableDayKeys.length) triggerDownload(buildSessionsCsv(daysMap), 'text/csv;charset=utf-8', `maapetit-fishing-sessions-${todayKey}.csv`);
+  };
+
+  const handleCopyMarkdown = async () => {
+    const text = formatFishingReportMarkdown({ accountLabel, selectedDay, dayDoc: selectedDoc, totals: data?.stats?.totals });
+    try {
+      await navigator.clipboard.writeText(text);
+      toast.success('已复制当日 Markdown 渔获战报');
+      return;
+    } catch {
+      const prevFocus = document.activeElement as HTMLElement | null;
+      const area = Object.assign(document.createElement('textarea'), { value: text, readOnly: true });
+      area.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+      document.body.append(area);
+      area.select();
+      try {
+        const ok = document.execCommand('copy');
+        toast[ok ? 'success' : 'error'](ok ? '已复制当日 Markdown 渔获战报' : '复制失败，请检查剪贴板权限');
+      } finally {
+        area.remove();
+        prevFocus?.focus({ preventScroll: true });
+      }
+    }
   };
 
   const latestRecordedDay = availableDayKeys[availableDayKeys.length - 1];
@@ -511,32 +553,32 @@ export function FishingReportPanel({
   return (
     <div className="space-y-4">
       {/* 顶部控制条：月份导航 + 导出/清空/刷新 */}
-      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-bg-secondary px-4 py-3">
-        <div className="flex items-center gap-2">
-          <CalendarDays className="h-4 w-4 text-accent" />
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-bg-secondary px-3 py-2.5 sm:px-4 sm:py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <CalendarDays className="h-4 w-4 shrink-0 text-accent" />
           <span className="text-sm font-semibold text-text-primary">渔获日报</span>
-          <span className="hidden text-xs text-text-muted sm:inline">
+          <span className="hidden text-xs text-text-muted md:inline">
             按游戏日（06:00 刷新）按天汇总钓鱼效率与鱼种产出
           </span>
         </div>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1 sm:ml-auto sm:gap-1.5">
           <div className="inline-flex items-center rounded-lg border border-border bg-bg-primary">
             <button
               type="button"
-              onClick={() => setMonthKey((prev) => shiftMonth(prev, -1))}
+              onClick={() => handleShiftMonth(-1)}
               aria-label="上个月"
-              className="rounded-l-lg p-1.5 text-text-secondary hover:bg-bg-hover"
+              className="rounded-l-lg p-1 text-text-secondary hover:bg-bg-hover sm:p-1.5"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
-            <span className="min-w-24 px-2 text-center text-xs font-medium tabular-nums text-text-primary">
+            <span className="min-w-[72px] px-1 text-center text-xs font-medium tabular-nums text-text-primary sm:min-w-24 sm:px-2">
               {formatMonthLabel(monthKey)}
             </span>
             <button
               type="button"
-              onClick={() => setMonthKey((prev) => shiftMonth(prev, 1))}
+              onClick={() => handleShiftMonth(1)}
               aria-label="下个月"
-              className="rounded-r-lg p-1.5 text-text-secondary hover:bg-bg-hover"
+              className="rounded-r-lg p-1 text-text-secondary hover:bg-bg-hover sm:p-1.5"
             >
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
@@ -547,7 +589,7 @@ export function FishingReportPanel({
               setMonthKey(todayKey.slice(0, 7));
               setSelectedDay(todayKey);
             }}
-            className="rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+            className="rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover sm:px-2.5 sm:py-1.5"
           >
             今天
           </button>
@@ -558,39 +600,63 @@ export function FishingReportPanel({
                 setMonthKey(latestRecordedDay.slice(0, 7));
                 setSelectedDay(latestRecordedDay);
               }}
-              className="rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover"
+              className="rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover sm:px-2.5 sm:py-1.5"
             >
-              最近记录
+              最近
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => void handleCopyMarkdown()}
+            disabled={!availableDayKeys.length}
+            title="复制当日与累计 Markdown 渔获战报"
+            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40 sm:px-2.5 sm:py-1.5"
+          >
+            <Copy className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">复制战报</span>
+            <span className="sm:hidden">战报</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCsv}
+            disabled={!availableDayKeys.length}
+            title="导出全部钓鱼会话流水 CSV（可用 Excel 打开）"
+            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40 sm:px-2.5 sm:py-1.5"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" />
+            <span>CSV</span>
+          </button>
           <button
             type="button"
             onClick={handleExportJson}
             disabled={!availableDayKeys.length}
             title="导出本地钓鱼统计 JSON"
-            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40"
+            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-40 sm:px-2.5 sm:py-1.5"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>导出</span>
+            <span>JSON</span>
           </button>
           <button
             type="button"
             onClick={() => setClearConfirmOpen(true)}
             disabled={clearing || !availableDayKeys.length}
             title="清空本地钓鱼统计"
-            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:border-error/40 hover:text-error disabled:opacity-40"
+            aria-label="清空本地钓鱼统计"
+            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:border-error/40 hover:text-error disabled:opacity-40 sm:px-2.5 sm:py-1.5"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span>清空</span>
+            <span className="hidden sm:inline">清空</span>
           </button>
           <button
             type="button"
             onClick={onRefresh}
             disabled={loading}
-            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-2.5 py-1.5 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-50"
+            title="刷新统计"
+            aria-label="刷新统计"
+            className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-primary px-1.5 py-1 text-xs text-text-secondary hover:bg-bg-hover disabled:opacity-50 sm:px-2.5 sm:py-1.5"
           >
             <RefreshCw className={clsx('h-3.5 w-3.5', loading && 'animate-spin')} />
-            <span>刷新</span>
+            <span className="hidden sm:inline">刷新</span>
           </button>
         </div>
       </div>
@@ -698,24 +764,25 @@ export function FishingReportPanel({
         />
       </div>
 
-      {/* 日历热力图 + 每日趋势柱状图 */}
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1.05fr)_minmax(0,1.15fr)]">
-        <Card
-          icon={CalendarDays}
-          title={`${formatMonthLabel(monthKey)} 每日渔获`}
-          aside={<span className="text-xs text-text-muted">点击日期查看当日流水</span>}
-        >
-          <div className="p-3">
+      {/* 宽屏左右双栏（左日历趋势 / 右明细）；窄屏监看模式优先展示当日明细，月历与趋势紧跟下方 */}
+      <div className="grid items-start gap-3 sm:gap-4 xl:grid-cols-[minmax(0,460px)_minmax(0,1fr)]">
+        <div className="order-2 min-w-0 space-y-3 sm:space-y-4 xl:order-1">
+          <Card
+            icon={CalendarDays}
+            title={`${formatMonthLabel(monthKey)} 每日渔获`}
+            aside={<span className="hidden text-xs text-text-muted sm:inline">点击日期联动明细</span>}
+          >
+          <div className="p-2.5 sm:p-3">
             <div className="mb-1.5 grid grid-cols-7 gap-1 text-center text-[11px] font-medium text-text-muted">
               {WEEKDAYS.map((wd) => (
-                <div key={wd} className="py-1">
+                <div key={wd} className="min-w-0 py-1">
                   {wd}
                 </div>
               ))}
             </div>
             <div className="grid grid-cols-7 gap-1">
               {Array.from({ length: leadingEmptyCells }).map((_, idx) => (
-                <div key={`pad-${idx}`} className="h-14 rounded-lg bg-bg-primary/30" />
+                <div key={`pad-${idx}`} className="h-11 rounded-lg bg-bg-primary/30" />
               ))}
               {monthDays.map((day) => {
                 const dayNum = Number(day.slice(8, 10));
@@ -741,7 +808,7 @@ export function FishingReportPanel({
                     type="button"
                     onClick={() => setSelectedDay(day)}
                     className={clsx(
-                      'relative flex h-14 flex-col justify-between rounded-lg border p-1.5 text-left transition-all',
+                      'relative flex h-11 flex-col justify-between rounded-lg border px-1.5 py-1 text-left transition-all',
                       isSelected
                         ? 'border-accent bg-accent/15 ring-1 ring-accent'
                         : hasActivity
@@ -833,7 +900,7 @@ export function FishingReportPanel({
             />
           }
         >
-          <div className="flex h-full flex-col justify-between p-4">
+          <div className="flex flex-col p-4">
             <div className="mb-2 flex items-center justify-between text-xs text-text-secondary">
               <span className="tabular-nums">{activeHoverDay}</span>
               <span className="font-medium tabular-nums text-text-primary">
@@ -861,12 +928,12 @@ export function FishingReportPanel({
               </span>
             </div>
             <div
-              className="flex h-44 items-end gap-1"
+              className="flex h-32 items-stretch gap-1"
               onMouseLeave={() => setHoverDay(null)}
             >
               {monthDays.map((day) => {
                 const val = dayMetricValue(daysMap[day], metric, fishFilter, knownFishRarity);
-                const heightPct = val > 0 ? Math.max(4, Math.round((val / chartPeak) * 100)) : 0;
+                const heightPx = val > 0 ? Math.max(6, Math.round((val / chartPeak) * 120)) : 2;
                 const isSelected = day === selectedDay;
                 const isHovered = day === hoverDay;
                 return (
@@ -876,11 +943,11 @@ export function FishingReportPanel({
                     onMouseEnter={() => setHoverDay(day)}
                     onClick={() => setSelectedDay(day)}
                     title={`${day}：${val.toLocaleString('zh-CN')}`}
-                    className="group flex h-full min-w-0 flex-1 flex-col justify-end"
+                    className="group flex h-32 min-w-0 flex-1 flex-col justify-end"
                   >
                     <div
                       className={clsx(
-                        'w-full rounded-t transition-all',
+                        'w-full rounded-t transition-colors',
                         metric === 'rare'
                           ? isSelected
                             ? 'bg-purple-500'
@@ -897,7 +964,7 @@ export function FishingReportPanel({
                                 ? 'bg-accent/45 group-hover:bg-accent/70'
                                 : 'bg-border/35',
                       )}
-                      style={{ height: val > 0 ? `${heightPct}%` : '2px' }}
+                      style={{ height: `${heightPx}px` }}
                     />
                   </button>
                 );
@@ -916,11 +983,12 @@ export function FishingReportPanel({
             </div>
           </div>
         </Card>
-      </div>
+        </div>
 
-      {/* 选中日渔获明细与流水 */}
+      {/* 选中日渔获明细与流水（宽屏右侧同屏对照；窄屏置顶便于实时监看） */}
       <Card
         icon={Fish}
+        className="order-1 min-w-0 xl:order-2"
         title={`${selectedDay} 渔获明细`}
         aside={
           <div className="flex flex-wrap items-center gap-2">
@@ -1239,6 +1307,7 @@ export function FishingReportPanel({
           </p>
         </div>
       </Card>
+      </div>
 
       <ConfirmDialog
         open={clearConfirmOpen}
