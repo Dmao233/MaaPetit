@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { formatNarrowLogBadge, resolveToolbarStartState } from '@/utils/narrowLayout';
+import {
+  formatNarrowLogBadge,
+  resolveNarrowAddPanelToggle,
+  resolveToolbarStartState,
+} from '@/utils/narrowLayout';
+import {
+  isValidWindowSize,
+  MIN_LEFT_PANEL_WIDTH,
+  MIN_WINDOW_HEIGHT,
+  MIN_WINDOW_WIDTH,
+} from '@/utils/windowUtils';
 
 describe('narrowLayout helpers', () => {
   it('formats log count badges cleanly and caps above 99', () => {
@@ -69,5 +79,38 @@ describe('narrowLayout helpers', () => {
         labels,
       }),
     ).toEqual({ tone: 'accent', icon: 'play', label: 'Start', disabled: false });
+  });
+
+  it('switches to tasks and opens add panel from non-task tabs without closing an open panel', () => {
+    expect(resolveNarrowAddPanelToggle('tasks', false)).toEqual({
+      nextTab: 'tasks',
+      nextShowAddPanel: true,
+    });
+    expect(resolveNarrowAddPanelToggle('tasks', true)).toEqual({
+      nextTab: 'tasks',
+      nextShowAddPanel: false,
+    });
+    expect(resolveNarrowAddPanelToggle('logs', false)).toEqual({
+      nextTab: 'tasks',
+      nextShowAddPanel: true,
+    });
+    expect(resolveNarrowAddPanelToggle('logs', true)).toEqual({
+      nextTab: 'tasks',
+      nextShowAddPanel: true,
+    });
+    expect(resolveNarrowAddPanelToggle('assist', true)).toEqual({
+      nextTab: 'tasks',
+      nextShowAddPanel: true,
+    });
+  });
+
+  it('accepts narrow side-monitor desktop window widths down to 480px and keeps desktop split safe', () => {
+    expect(MIN_WINDOW_WIDTH).toBe(480);
+    expect(isValidWindowSize(480, MIN_WINDOW_HEIGHT)).toBe(true);
+    expect(isValidWindowSize(520, 720)).toBe(true);
+    expect(isValidWindowSize(479, MIN_WINDOW_HEIGHT)).toBe(false);
+    expect(isValidWindowSize(520, MIN_WINDOW_HEIGHT - 1)).toBe(false);
+    // Desktop split-pane (>= 768px): left min + 4px resizer + 240px right min must fit
+    expect(MIN_LEFT_PANEL_WIDTH + 4 + 240).toBeLessThanOrEqual(768);
   });
 });

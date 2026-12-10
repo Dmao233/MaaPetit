@@ -107,8 +107,8 @@ const SETUP_VERSION = 1;
 const STARTUP_FREE_NOTICE_LOG_ID = 'maapetit-startup-free-notice';
 import { startGlobalCallbackListener } from './components/connection/callbackCache';
 import { useIsMobile } from '@/hooks/useIsMobile';
-import { ListTodo, ScrollText, Sparkles } from 'lucide-react';
-import { formatNarrowLogBadge, type NarrowPaneTab } from '@/utils/narrowLayout';
+import { NarrowPaneTabs } from '@/components/NarrowPaneTabs';
+import { resolveNarrowAddPanelToggle, type NarrowPaneTab } from '@/utils/narrowLayout';
 import { defaultConfig, defaultWindowSize, isValidMxuConfig } from '@/types/config';
 
 const log = loggers.app;
@@ -214,9 +214,6 @@ function App() {
 
   const { t } = useTranslation();
   const isMobile = useIsMobile();
-  const activeLogCount = useAppStore((state) =>
-    state.activeInstanceId ? state.instanceLogs[state.activeInstanceId]?.length ?? 0 : 0,
-  );
 
   // 启用 MAA 回调日志监听
   useMaaCallbackLogger();
@@ -401,11 +398,15 @@ function App() {
         // 如果宽度小于最小宽度的一半 (160px)，折叠
         store.setRightPanelCollapsed(true);
       } else {
-        // 否则展开，并更新宽度（限制在 320-最大可用宽度 之间）
+        // 否则展开，并更新宽度（宽屏下限 320px，紧凑桌面宽下自动收敛至最小可用宽 240px）
         // 最大宽度 = 窗口宽度 - 左侧最小宽度 - 分隔条宽度(约4px)
-        const maxWidth = Math.min(800, document.body.clientWidth - MIN_LEFT_PANEL_WIDTH - 4);
+        const maxWidth = Math.max(
+          240,
+          Math.min(800, document.body.clientWidth - MIN_LEFT_PANEL_WIDTH - 4),
+        );
         store.setRightPanelCollapsed(false);
-        const clampedWidth = Math.max(320, Math.min(maxWidth, newWidth));
+        const minDraggableWidth = Math.min(320, maxWidth);
+        const clampedWidth = Math.max(minDraggableWidth, Math.min(maxWidth, newWidth));
         store.setRightPanelWidth(clampedWidth);
       }
     };
@@ -1847,12 +1848,12 @@ function App() {
         <ConnectionLostOverlay />
         <TitleBar />
         <WebUIBetaBanner />
+        {content}
         {showInstallConfirmModal && (
           <Suspense fallback={null}>
             <LazyInstallConfirmModal />
           </Suspense>
         )}
-        {content}
       </div>
       {toaster}
     </div>
@@ -1932,13 +1933,6 @@ function App() {
   }
 
   // 主页面
-  const narrowLogBadge = formatNarrowLogBadge(activeLogCount);
-  const narrowTabs: Array<{ id: NarrowPaneTab; label: string; Icon: typeof ListTodo; badge?: string | null }> = [
-    { id: 'tasks', label: t('taskList.title'), Icon: ListTodo },
-    { id: 'logs', label: t('logs.title'), Icon: ScrollText, badge: narrowLogBadge },
-    { id: 'assist', label: t('quickAssist.title'), Icon: Sparkles },
-  ];
-
   return renderAppShell(
     <>
         {/* 欢迎弹窗 */}
@@ -2005,39 +1999,9 @@ function App() {
         ) : isMobile ? (
           /* 窄屏侧边副屏模式：顶部连接与视图切换 + 独立滚动内容 + 底部固定工具栏 */
           <div key="main-view-mobile" className="flex-1 flex flex-col min-h-0 overflow-hidden">
-            <div className="shrink-0 px-2 pt-2 space-y-1.5 border-b border-border bg-bg-primary">
+            <div className="shrink-0 max-h-[42%] overflow-y-auto px-2 pt-2 space-y-1.5 border-b border-border bg-bg-primary">
               <ConnectionPanel />
-              <div
-                role="tablist"
-                aria-label={t('taskList.title')}
-                className="grid grid-cols-3 gap-1 pb-2"
-              >
-                {narrowTabs.map(({ id, label, Icon, badge }) => {
-                  const active = narrowTab === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setNarrowTab(id)}
-                      className={`flex min-w-0 items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                        active
-                          ? 'bg-accent/15 text-accent ring-1 ring-inset ring-accent/40'
-                          : 'bg-bg-secondary text-text-secondary hover:bg-bg-hover hover:text-text-primary'
-                      }`}
-                    >
-                      <Icon className="w-3.5 h-3.5 shrink-0" />
-                      <span className="truncate">{label}</span>
-                      {badge && (
-                        <span className="shrink-0 rounded-full bg-accent/20 px-1.5 py-0.2 text-[10px] tabular-nums text-accent">
-                          {badge}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
+              <NarrowPaneTabs activeTab={narrowTab} onChange={setNarrowTab} />
             </div>
 
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -2069,8 +2033,12 @@ function App() {
             <Toolbar
               showAddPanel={showAddTaskPanel}
               onToggleAddPanel={() => {
-                setNarrowTab('tasks');
-                setShowAddTaskPanel(!showAddTaskPanel);
+                const { nextTab, nextShowAddPanel } = resolveNarrowAddPanelToggle(
+                  narrowTab,
+                  showAddTaskPanel,
+                );
+                setNarrowTab(nextTab);
+                setShowAddTaskPanel(nextShowAddPanel);
               }}
             />
           </div>

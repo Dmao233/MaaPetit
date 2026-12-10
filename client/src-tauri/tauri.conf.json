@@ -18,7 +18,7 @@
         "title": "MaaPetit",
         "width": 1000,
         "height": 618,
-        "minWidth": 850,
+        "minWidth": 480,
         "minHeight": 525,
         "decorations": true,
         "shadow": true,

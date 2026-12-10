@@ -1800,7 +1800,7 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
   return (
     <div
       className={clsx(
-        'flex shrink-0 items-center justify-between gap-2 px-2 py-1.5 sm:px-3 sm:py-2 bg-bg-secondary border-t border-border',
+        '@container flex shrink-0 items-center justify-between gap-2 px-2 py-1.5 sm:px-3 sm:py-2 bg-bg-secondary border-t border-border',
         className,
       )}
     >
@@ -1813,7 +1813,7 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             onClick={onClick}
             disabled={disabled}
             className={clsx(
-              'flex shrink-0 items-center gap-1 sm:gap-1.5 px-2 py-1.5 sm:px-2.5 rounded-lg text-sm transition-colors',
+              'flex min-w-0 items-center gap-1 @[640px]:gap-1.5 px-2 py-1.5 @[640px]:px-2.5 rounded-lg text-sm transition-colors',
               disabled
                 ? 'text-text-muted cursor-not-allowed'
                 : active
@@ -1824,7 +1824,7 @@ export function Toolbar({ showAddPanel, onToggleAddPanel, className }: ToolbarPr
             aria-label={label}
           >
             <Icon className="w-4 h-4 shrink-0" />
-            <span className="hidden sm:inline whitespace-nowrap">{label}</span>
+            <span className="hidden @[640px]:inline truncate">{label}</span>
           </button>
         ))}
       </div>

@@ -26,6 +26,16 @@ export function formatNarrowLogBadge(count: number): string | null {
   return normalized > 99 ? '99+' : String(normalized);
 }
 
+export function resolveNarrowAddPanelToggle(
+  currentTab: NarrowPaneTab,
+  isAddPanelOpen: boolean,
+): { nextTab: NarrowPaneTab; nextShowAddPanel: boolean } {
+  return {
+    nextTab: 'tasks',
+    nextShowAddPanel: currentTab === 'tasks' ? !isAddPanelOpen : true,
+  };
+}
+
 export function resolveToolbarStartState(input: ToolbarStartStateInput): ToolbarStartState {
   const { isStopping, isRunning, isStarting, isDisabled, labels } = input;
   if (isStopping) {

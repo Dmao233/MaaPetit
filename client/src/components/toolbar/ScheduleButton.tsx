@@ -29,7 +29,7 @@ export function ScheduleButton({
       <button
         onClick={onToggle}
         className={clsx(
-          'flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 sm:px-3 sm:py-2 rounded-lg text-sm whitespace-nowrap transition-colors relative',
+          'flex shrink-0 items-center gap-1.5 px-2.5 py-1.5 @[520px]:px-3 @[520px]:py-2 rounded-lg text-sm whitespace-nowrap transition-colors relative',
           scheduleExecution
             ? 'bg-success text-white'
             : showPanel
@@ -41,9 +41,14 @@ export function ScheduleButton({
             ? t('schedule.executingPolicy', { name: scheduleExecution.policyName })
             : t('schedule.title')
         }
+        aria-label={
+          scheduleExecution
+            ? t('schedule.executingPolicy', { name: scheduleExecution.policyName })
+            : t('schedule.title')
+        }
       >
-        <Clock className={clsx('w-4 h-4', scheduleExecution && 'animate-pulse')} />
-        <span className="hidden sm:inline">{t('schedule.button')}</span>
+        <Clock className={clsx('w-4 h-4 shrink-0', scheduleExecution && 'animate-pulse')} />
+        <span className="hidden @[520px]:inline">{t('schedule.button')}</span>
         {/* 启用数量徽章 */}
         {enabledCount > 0 && !showPanel && !scheduleExecution && (
           <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 flex items-center justify-center bg-accent text-on-accent text-xs font-medium rounded-full">

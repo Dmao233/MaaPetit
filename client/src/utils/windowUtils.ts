@@ -6,8 +6,8 @@ export { isTauri };
 
 const log = loggers.app;
 
-// 最小窗口尺寸（逻辑像素）
-export const MIN_WINDOW_WIDTH = 800;
+// 最小窗口尺寸（逻辑像素，支持 480px+ 窄屏侧边副屏原生停靠）
+export const MIN_WINDOW_WIDTH = 480;
 export const MIN_WINDOW_HEIGHT = 500;
 
 // 最大窗口尺寸（逻辑像素）
@@ -15,8 +15,8 @@ export const MIN_WINDOW_HEIGHT = 500;
 export const MAX_WINDOW_WIDTH = 16384;
 export const MAX_WINDOW_HEIGHT = 16384;
 
-// 左侧面板最小宽度（确保工具栏按钮文字不换行）
-export const MIN_LEFT_PANEL_WIDTH = 530;
+// 桌面分栏模式下左侧面板最小宽度（与右栏 240px + 4px 分隔条匹配，确保 >=768px 不溢出）
+export const MIN_LEFT_PANEL_WIDTH = 520;
 
 /**
  * 验证窗口尺寸是否有效
