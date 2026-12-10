@@ -1,0 +1,382 @@
+from __future__ import annotations
+
+from collections import Counter
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from maapetit.agent import fishing_shared as fs
+from maapetit.agent.action import bazaar_bridge_fishing as bf_mod
+from maapetit.agent.action import coastal_fishing as cf_mod
+from maapetit.agent.action import fishing as f_mod
+from maapetit.agent.fishing_vision import NO_STAMINA_KEYWORDS, REJECT_CAST_KEYWORDS
+
+
+class _FakeRuntime:
+    def __init__(self, frames=None, *, texts=None, stop_after: int | None = None):
+        self._frames = list(frames or ["f0"])
+        self._idx = 0
+        self._texts = dict(texts or {})
+        self._stop_after = stop_after
+        self.stopped = False
+        self.logs: list[str] = []
+        self.sleeps: list[float] = []
+        self.controller = object()
+
+    def capture(self):
+        if self._idx < len(self._frames):
+            frame = self._frames[self._idx]
+            self._idx += 1
+        else:
+            frame = self._frames[-1]
+        if self._stop_after is not None and self._idx >= self._stop_after:
+            self.stopped = True
+        return frame
+
+    def sleep(self, sec: float) -> None:
+        self.sleeps.append(sec)
+
+    def log(self, msg: str, **_kw) -> None:
+        self.logs.append(msg)
+
+    def find_text(self, keywords, *, roi=None, frame=None, ignore_case=True):
+        matched = self._texts.get(frame)
+        if matched is None:
+            return None
+        for kw in keywords:
+            if kw in matched:
+                return SimpleNamespace(text=matched)
+        return None
+
+
+class _FakeAdapter:
+    def __init__(self):
+        self.checked = 0
+        self.released = 0
+
+    def check(self) -> None:
+        self.checked += 1
+
+    def release(self) -> None:
+        self.released += 1
+
+
+class _FakeFoodVision:
+    def __init__(self, *, ready: bool = True, hud_visible: bool = True, hunger_zero: bool = True, food_configured: bool = True):
+        self.ready = ready
+        self._state = SimpleNamespace(
+            hud_visible=hud_visible,
+            hunger_zero=hunger_zero,
+            food_configured=food_configured,
+        )
+
+    def inspect(self, _frame):
+        return self._state
+
+
+class _FakeClock:
+    def __init__(self, step: float = 0.2):
+        self.t = 0.0
+        self.step = step
+
+    def monotonic(self) -> float:
+        cur = self.t
+        self.t += self.step
+        return cur
+
+
+class FishingSharedTests(unittest.TestCase):
+    def test_hooks_from_namespace_overrides_matching_entries(self) -> None:
+        sentinel = lambda *_a, **_kw: "custom"
+        hooks = fs.FishingRuntimeHooks.from_namespace({"run_reel_loop": sentinel, "unrelated": 123})
+        self.assertIs(hooks.run_reel_loop, sentinel)
+        self.assertIs(hooks.perform_safe_eat, fs.DEFAULT_HOOKS.perform_safe_eat)
+
+    def test_is_zero_hunger_checks_ready_and_hud(self) -> None:
+        self.assertFalse(fs.is_zero_hunger(_FakeFoodVision(ready=False), "f"))
+        self.assertFalse(fs.is_zero_hunger(_FakeFoodVision(hud_visible=False, hunger_zero=True), "f"))
+        self.assertFalse(fs.is_zero_hunger(_FakeFoodVision(hud_visible=True, hunger_zero=False), "f"))
+        self.assertTrue(fs.is_zero_hunger(_FakeFoodVision(hud_visible=True, hunger_zero=True), "f"))
+
+    def test_record_catch_info_and_ocr_update_counter(self) -> None:
+        counts: Counter[str] = Counter()
+        hooks = fs.FishingRuntimeHooks(
+            recognize_catch_info=lambda *_a, **_kw: SimpleNamespace(name="星光鱼", is_radiant=True),
+        )
+        name = fs.record_catch_ocr(_FakeRuntime(), counts, hooks=hooks)
+        self.assertEqual(name, "星光鱼")
+        self.assertEqual(counts["星光鱼"], 1)
+
+        empty_hooks = fs.FishingRuntimeHooks(
+            recognize_catch_info=lambda *_a, **_kw: SimpleNamespace(name=None, is_radiant=False),
+        )
+        self.assertIsNone(fs.record_catch_ocr(_FakeRuntime(), counts, hooks=empty_hooks))
+        self.assertEqual(dict(counts), {"星光鱼": 1})
+
+    def test_pitch_to_top_down_moves_camera_and_respects_stop(self) -> None:
+        rt = _FakeRuntime()
+        ad = _FakeAdapter()
+        moves: list[tuple[int, int]] = []
+        hooks = fs.FishingRuntimeHooks(relative_camera=lambda _c, dx, dy: moves.append((dx, dy)))
+        fs.pitch_to_top_down(rt, ad, steps=3, dy_step=200, settle_s=0.1, hooks=hooks)
+        self.assertEqual(ad.checked, 1)
+        self.assertEqual(moves, [(0, 200), (0, 200), (0, 200)])
+        self.assertEqual(rt.sleeps, [0.03, 0.03, 0.03, 0.1])
+
+        rt2 = _FakeRuntime()
+        moves2: list[tuple[int, int]] = []
+
+        def _stop_on_second(_c, dx, dy):
+            moves2.append((dx, dy))
+            if len(moves2) == 2:
+                rt2.stopped = True
+
+        fs.pitch_to_top_down(
+            rt2,
+            _FakeAdapter(),
+            steps=5,
+            dy_step=180,
+            settle_s=0.12,
+            hooks=fs.FishingRuntimeHooks(relative_camera=_stop_on_second),
+        )
+        self.assertEqual(len(moves2), 2)
+
+    def test_ensure_stamina_branches(self) -> None:
+        rt = _FakeRuntime()
+        ad = _FakeAdapter()
+        ok, eats, frame, released = fs.ensure_stamina(
+            rt, ad, _FakeFoodVision(hunger_zero=False), "f0", auto_eat=True, mode_label="海岸巡逻钓鱼",
+        )
+        self.assertEqual((ok, eats, frame, released), (True, 0, "f0", False))
+        self.assertEqual(ad.released, 0)
+
+        rt_no_auto = _FakeRuntime()
+        ad_no_auto = _FakeAdapter()
+        ok, eats, _, released = fs.ensure_stamina(
+            rt_no_auto, ad_no_auto, _FakeFoodVision(hunger_zero=True), "f0", auto_eat=False, mode_label="街市绕桥钓鱼",
+        )
+        self.assertEqual((ok, eats, released), (False, 0, True))
+        self.assertEqual(ad_no_auto.released, 1)
+        self.assertTrue(any("街市绕桥钓鱼" in m for m in rt_no_auto.logs))
+
+        rt_no_cfg = _FakeRuntime()
+        ok, _, _, released = fs.ensure_stamina(
+            rt_no_cfg, _FakeAdapter(), _FakeFoodVision(food_configured=False), "f0", auto_eat=True, mode_label="海岸巡逻钓鱼",
+        )
+        self.assertEqual((ok, released), (False, True))
+        self.assertTrue(any("未配置食物" in m for m in rt_no_cfg.logs))
+
+        rt_eat = _FakeRuntime()
+        hooks_ok = fs.FishingRuntimeHooks(perform_safe_eat=lambda *_a, **_kw: (True, 1, "f_after"))
+        ok, eats, latest, released = fs.ensure_stamina(
+            rt_eat, _FakeAdapter(), _FakeFoodVision(), "f0", auto_eat=True, mode_label="海岸巡逻钓鱼", hooks=hooks_ok,
+        )
+        self.assertEqual((ok, eats, latest, released), (True, 1, "f_after", True))
+
+        rt_fail = _FakeRuntime()
+        hooks_fail = fs.FishingRuntimeHooks(perform_safe_eat=lambda *_a, **_kw: (False, 0, "f_fail"))
+        ok, eats, latest, released = fs.ensure_stamina(
+            rt_fail, _FakeAdapter(), _FakeFoodVision(), "f0", auto_eat=True, mode_label="海岸巡逻钓鱼", hooks=hooks_fail,
+        )
+        self.assertEqual((ok, eats, latest, released), (False, 0, "f_fail", True))
+        self.assertTrue(any("连续 2 次按 Z" in m for m in rt_fail.logs))
+
+    def test_try_fallback_eat_order_and_unconfirmed_policy(self) -> None:
+        events: list[str] = []
+
+        def _retract(_rt, _ad, _fv, ref, **_kw):
+            events.append("retract")
+            return ref
+
+        def _eat(*_a, **_kw):
+            events.append("eat")
+            return (False, 0, None)
+
+        hooks = fs.FishingRuntimeHooks(retract_if_line_still_active=_retract, perform_safe_eat=_eat)
+        rt_strict = _FakeRuntime()
+        ad = _FakeAdapter()
+        res_strict = fs.try_fallback_eat(
+            rt_strict, _FakeFoodVision(), "f0",
+            auto_eat=True, exhausted_recoveries=0, reason="low", mode_label="海岸巡逻钓鱼",
+            continue_on_unconfirmed=False, adapter=ad, hooks=hooks,
+        )
+        self.assertEqual(events, ["retract", "eat"])
+        self.assertEqual(ad.released, 1)
+        self.assertFalse(res_strict.should_continue)
+        self.assertEqual(res_strict.next_recoveries, 1)
+        self.assertTrue(any("未能确认体力恢复" in m for m in rt_strict.logs))
+
+        rt_spot = _FakeRuntime()
+        res_spot = fs.try_fallback_eat(
+            rt_spot, _FakeFoodVision(), "f0",
+            auto_eat=True, exhausted_recoveries=0, reason="low", mode_label="自动钓鱼",
+            continue_on_unconfirmed=True, hooks=hooks,
+        )
+        self.assertTrue(res_spot.should_continue)
+        self.assertFalse(res_spot.recovered)
+        self.assertEqual(res_spot.next_recoveries, 1)
+        self.assertEqual(rt_spot.logs, [])
+
+    def test_confirm_cast_entered_statuses(self) -> None:
+        vision = SimpleNamespace(tool_tab_ready=True, is_tool_visible=lambda f: f == "tab_on")
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.5).monotonic):
+            ok = fs.confirm_cast_entered(_FakeRuntime(["tab_on", "tab_off"]), vision)
+            self.assertEqual(ok.status, "confirmed")
+            self.assertEqual(ok.frame, "tab_off")
+
+        stamina_kw = NO_STAMINA_KEYWORDS[0]
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.5).monotonic):
+            stam = fs.confirm_cast_entered(
+                _FakeRuntime(["tab_on", "tab_off"], texts={"tab_off": stamina_kw}), vision,
+            )
+            self.assertEqual(stam.status, "stamina")
+            self.assertEqual(stam.frame, "tab_off")
+
+        reject_kw = REJECT_CAST_KEYWORDS[0]
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(1.2).monotonic):
+            unconf = fs.confirm_cast_entered(
+                _FakeRuntime(["tab_on", "tab_on", "tab_on"], texts={"tab_on": reject_kw}), vision,
+            )
+            self.assertEqual(unconf.status, "unconfirmed")
+            self.assertTrue(unconf.rejected)
+
+    def test_wait_for_bite_popup_reset_and_escape(self) -> None:
+        reset_calls = [0]
+        popup_calls = [0]
+        vision = SimpleNamespace(
+            tool_tab_ready=True,
+            rod_action_ready=False,
+            is_tool_visible=lambda _f: False,
+            detect_bite=lambda f: SimpleNamespace(scale=1.0) if f == "bite" else None,
+        )
+        detector = SimpleNamespace(detect=lambda _f: None)
+
+        def _dismiss(_rt, _f):
+            popup_calls[0] += 1
+            return (True, "after_popup")
+
+        hooks = fs.FishingRuntimeHooks(
+            has_fishing_blocking_popup_cue=lambda f: f == "social",
+            dismiss_fishing_blocking_popup=_dismiss,
+        )
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.7).monotonic):
+            res = fs.wait_for_bite(
+                _FakeRuntime(["f1", "social", "bite"]),
+                _FakeAdapter(),
+                vision,
+                detector,
+                _FakeFoodVision(ready=False),
+                initial_frame="f0",
+                bite_timeout=20.0,
+                reset_escape=lambda: reset_calls.__setitem__(0, reset_calls[0] + 1),
+                hooks=hooks,
+            )
+        self.assertEqual(res.status, "bite")
+        self.assertEqual(popup_calls[0], 1)
+        self.assertEqual(reset_calls[0], 1)
+
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.5).monotonic):
+            esc = fs.wait_for_bite(
+                _FakeRuntime(["f1", "f2"]),
+                _FakeAdapter(),
+                vision,
+                detector,
+                _FakeFoodVision(ready=False),
+                initial_frame="f0",
+                bite_timeout=20.0,
+                check_escape=lambda f, _now, _start: f == "f2",
+                hooks=fs.FishingRuntimeHooks(has_fishing_blocking_popup_cue=lambda _f: False),
+            )
+        self.assertEqual(esc.status, "escaped")
+
+    def test_wait_for_bite_tab_return_stamina_and_network_guard(self) -> None:
+        vision = SimpleNamespace(
+            tool_tab_ready=True,
+            rod_action_ready=False,
+            is_tool_visible=lambda _f: True,
+            detect_bite=lambda _f: None,
+        )
+        detector = SimpleNamespace(detect=lambda _f: None)
+        rt_tab = _FakeRuntime(["f1", "f2", "f3", "f4", "f5"])
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(1.0).monotonic):
+            res = fs.wait_for_bite(
+                rt_tab,
+                _FakeAdapter(),
+                vision,
+                detector,
+                _FakeFoodVision(ready=True, hud_visible=True, hunger_zero=True),
+                initial_frame="f0",
+                bite_timeout=10.0,
+                hooks=fs.FishingRuntimeHooks(has_fishing_blocking_popup_cue=lambda _f: False),
+            )
+        self.assertEqual(res.status, "stamina")
+        self.assertTrue(res.cast_cancelled)
+        self.assertLessEqual(rt_tab._idx, 4)
+
+        guard = SimpleNamespace(
+            check_and_recover=lambda *_a, **_kw: SimpleNamespace(fatal=True, message="断线超时", status="failed", recovered=False, frame=None)
+        )
+        with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(0.6).monotonic):
+            net_res = fs.wait_for_bite(
+                _FakeRuntime(["f1", "f2", "f3"]),
+                _FakeAdapter(),
+                vision,
+                detector,
+                _FakeFoodVision(ready=False),
+                initial_frame="f0",
+                bite_timeout=20.0,
+                network_guard=guard,
+                hooks=fs.FishingRuntimeHooks(has_fishing_blocking_popup_cue=lambda _f: False),
+            )
+        self.assertEqual(net_res.status, "network_failed")
+        self.assertEqual(net_res.network_error, "断线超时")
+
+    def test_settle_catch_outcome_and_finish_cast_and_reel_snap_policy(self) -> None:
+        counts: Counter[str] = Counter()
+        rt = _FakeRuntime()
+        vision = SimpleNamespace()
+        detector = SimpleNamespace(detect=lambda _f: None)
+        hooks_snap = fs.FishingRuntimeHooks(is_line_snap_after_reel=lambda *_a, **_kw: True)
+        res_miss = fs.settle_catch_outcome(
+            rt, vision, detector, reel_outcome="caught", cast_idx=2, red_pauses=1,
+            record_harvest=True, harvest_counts=counts, line_snap_outcome="miss", hooks=hooks_snap,
+        )
+        self.assertEqual(res_miss.outcome, "miss")
+
+        res_esc = fs.settle_catch_outcome(
+            rt, vision, detector, reel_outcome="caught", cast_idx=2, red_pauses=1,
+            record_harvest=True, harvest_counts=counts, line_snap_outcome="escaped", hooks=hooks_snap,
+        )
+        self.assertEqual(res_esc.outcome, "escaped")
+
+        hooks_new = fs.FishingRuntimeHooks(
+            inspect_catch_toast_rarity=lambda _tf: ("rare", (10, 20, 30)),
+            finish_catch_dialogue=lambda *_a, **_kw: SimpleNamespace(name="蓝鳍鱼", is_radiant=True),
+        )
+        res_new = fs.settle_catch_outcome(
+            rt, vision, detector, reel_outcome="new_catch", cast_idx=3, red_pauses=2,
+            record_harvest=True, harvest_counts=counts, new_catch_log_suffix="，自动关闭气泡", hooks=hooks_new,
+        )
+        self.assertEqual(res_new.outcome, "caught")
+        self.assertEqual(res_new.last_catch_info, ("蓝鳍鱼", "rare", (10, 20, 30)))
+        self.assertTrue(res_new.last_catch_radiant)
+        self.assertTrue(res_new.last_catch_new)
+        self.assertTrue(any("自动关闭气泡" in m for m in rt.logs))
+
+    def test_base_fishing_action_subclasses_preserve_mode_defaults(self) -> None:
+        self.assertEqual(cf_mod.CoastalFishingAction._FISHING_MODE_LABEL, "海岸巡逻钓鱼")
+        self.assertEqual(bf_mod.BazaarBridgeFishingAction._FISHING_MODE_LABEL, "街市绕桥钓鱼")
+        self.assertEqual(f_mod.FishingAction._FISHING_MODE_LABEL, "自动钓鱼")
+        self.assertEqual(cf_mod.CoastalFishingAction._PITCH_DEFAULT_STEPS, 12)
+        self.assertEqual(bf_mod.BazaarBridgeFishingAction._PITCH_DEFAULT_STEPS, 7)
+
+        action = cf_mod.CoastalFishingAction()
+        ok, eats, _, = action._ensure_stamina(
+            _FakeRuntime(), _FakeAdapter(), _FakeFoodVision(hunger_zero=False), "f0", auto_eat=True,
+        )
+        self.assertEqual((ok, eats), (True, 0))
+        self.assertFalse(action._last_ensure_stamina_released)
+
+
+if __name__ == "__main__":
+    unittest.main()
