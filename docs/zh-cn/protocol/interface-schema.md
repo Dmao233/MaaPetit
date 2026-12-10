@@ -88,10 +88,10 @@ MaaPetit 在 `interface.json` 中声明 1 个 Windows 控制器与 2 个 Linux �
 | `routine` | 日常领取 | `Gift` | 默认面向所有用户可见 |
 | `game_control` | 游戏启停 | `Power` | 默认面向所有用户可见 |
 | `periodic` | 自动钓鱼与做菜 | `Compass` | 默认面向所有用户可见 |
-| `daily` | 日常（开发中） | `Calendar` | 任务带 `"developer_only": true`，仅客户端开启开发者模式时在界面显示 |
+| `daily` | 日常（开发中） | `Calendar` | 任务带 `"developer_only": true`，仅客户端开启开发者模式时在界面显示，并被 MCP 屏蔽 |
 | `developer` | 开发与调试 | `Wrench` | 任务带 `"developer_only": true`，且被 MCP 列入 `HIDDEN_GROUPS` 强制屏蔽 |
 
-在 `ai/mcp_server.py` 中，`HIDDEN_GROUPS` 固定为 `{"developer", "developer_zhaoxi", "developer_xinghai"}`。任何 `group` 命中该集合的任务都不会出现在 MCP 的 `list_tasks`、`get_task_options` 与 `add_task` 中，防止外部 AI 误开启需要人工布置场景的调试或采图任务。
+在 `src/maapetit/mcp.py`（兼容入口 `ai/mcp_server.py`）中，`HIDDEN_GROUPS` 固定为 `{"developer", "developer_zhaoxi", "developer_xinghai"}`。任何标记 `developer_only` 或 `group` 命中该集合的任务都不会出现在 MCP 的 `get_setup_status`、`list_tasks`、`get_task_options`、`add_task`、`set_task_enabled` 与 `set_task_option` 中，防止外部 AI 误开启开发中的任务或需要人工布置场景的调试/采图任务。
 
 ### 遥测端点配置（`telemetry`）
 

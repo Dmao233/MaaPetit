@@ -88,7 +88,7 @@ def load_interface():
 
 
 def visible(task):
-    return not HIDDEN_GROUPS.intersection(task.get("group", []))
+    return not task.get("developer_only") and not HIDDEN_GROUPS.intersection(task.get("group", []))
 
 
 def task_definitions(interface):
@@ -130,16 +130,45 @@ def describe_option(key, definition):
     return result
 
 
-def running():
-    """Whether the app holds the config. Unknown counts as running, so writes stay safe."""
-    if os.name != "nt":
+_PROC_ROOT = Path("/proc")
+_LINUX_APP_NAMES = frozenset({"maapetit", "mxu"})
+
+
+def _linux_running() -> bool:
+    """Detect whether MaaPetit/mxu is running on Linux via /proc (fail-closed if unreadable)."""
+    if not _PROC_ROOT.is_dir():
         return True
     try:
-        output = subprocess.run(["tasklist", "/FI", "IMAGENAME eq MaaPetit.exe", "/NH"], capture_output=True,
-                                text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW).stdout
-    except (OSError, subprocess.SubprocessError):
+        entries = list(_PROC_ROOT.iterdir())
+    except OSError:
         return True
-    return "maapetit.exe" in output.lower()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if comm in _LINUX_APP_NAMES:
+                return True
+            cmdline = (entry / "cmdline").read_bytes().split(b"\x00", 1)[0].decode("utf-8", errors="ignore")
+            if Path(cmdline).name.lower() in _LINUX_APP_NAMES:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def running():
+    """Whether the app holds the config. Unknown counts as running, so writes stay safe."""
+    if os.name == "nt":
+        try:
+            output = subprocess.run(["tasklist", "/FI", "IMAGENAME eq MaaPetit.exe", "/NH"], capture_output=True,
+                                    text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW).stdout
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return "maapetit.exe" in output.lower()
+    if sys.platform.startswith("linux"):
+        return _linux_running()
+    return True
 
 
 def load_config():
@@ -238,10 +267,19 @@ def get_setup_status(_):
                          "所选任务涉及的界面或地图功能（如星空街市、足迹手册）已在游戏内解锁"],
     }
     if config:
+        definitions = task_definitions(interface)
         status["first_run_notice_confirmed"] = bool(config.get("settings", {}).get("setupVersion"))
-        status["pages"] = [{"name": page.get("name"), "tasks": [
-            {"task": task.get("taskName"), "enabled": task.get("enabled", False)} for task in page.get("tasks", [])
-        ]} for page in config.get("instances", [])]
+        status["pages"] = [
+            {
+                "name": page.get("name"),
+                "tasks": [
+                    {"task": task.get("taskName"), "enabled": task.get("enabled", False)}
+                    for task in page.get("tasks", [])
+                    if visible(definitions.get(task.get("taskName")) or {})
+                ],
+            }
+            for page in config.get("instances", [])
+        ]
     return status
 
 
@@ -478,9 +516,17 @@ def writable_config():
     return config
 
 
+def _visible_task_definition(interface, task_name):
+    definition = task_definitions(interface).get(task_name)
+    if not definition or not visible(definition):
+        raise ToolError(f"没有任务 {task_name}，可以先调用 list_tasks。")
+    return definition
+
+
 def set_task_enabled(args):
     config = writable_config()
     page = page_of(config, args["page"])
+    _visible_task_definition(load_interface(), args["task"])
     task = task_of(page, args["task"])
     if not isinstance(args["enabled"], bool):
         raise ToolError("enabled 需要 true 或 false。")
@@ -491,10 +537,7 @@ def set_task_enabled(args):
 def add_task(args):
     config = writable_config()
     page = page_of(config, args["page"])
-    interface = load_interface()
-    definition = task_definitions(interface).get(args["task"])
-    if not definition or not visible(definition):
-        raise ToolError(f"没有任务 {args['task']}，可以先调用 list_tasks。")
+    _visible_task_definition(load_interface(), args["task"])
     if any(task.get("taskName") == args["task"] for task in page.get("tasks", [])):
         raise ToolError(f"配置页已经有任务 {args['task']}。")
     page.setdefault("tasks", []).append({"id": uuid4().hex[:7], "taskName": args["task"], "enabled": True,
@@ -506,9 +549,7 @@ def set_task_option(args):
     config = writable_config()
     page = page_of(config, args["page"])
     interface = load_interface()
-    definition = task_definitions(interface).get(args["task"])
-    if not definition:
-        raise ToolError(f"没有任务 {args['task']}。")
+    definition = _visible_task_definition(interface, args["task"])
     allowed = []
     for key in definition.get("option", []):
         option_keys(key, interface["options"], allowed)

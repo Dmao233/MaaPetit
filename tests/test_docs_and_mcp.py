@@ -469,5 +469,267 @@ class McpReadManualTests(unittest.TestCase):
         self.assertNotIn("deprecated", result.stdout.lower())
 
 
+class McpWriteGuardTests(unittest.TestCase):
+    def _write_temp_config(self, root: Path, tasks: list[dict]) -> Path:
+        cfg_path = root / "config" / "mxu-MaaPetit.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            json.dumps(
+                {
+                    "version": "1.0",
+                    "instances": [{"id": "inst-1", "name": "默认", "tasks": tasks}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return cfg_path
+
+    def test_hidden_developer_tasks_are_blocked_in_set_task_option_and_set_task_enabled(self):
+        interface = mcp_server.load_interface()
+        hidden_task = next(
+            (
+                task
+                for task in interface["tasks"]
+                if mcp_server.HIDDEN_GROUPS.intersection(task.get("group", []))
+            ),
+            None,
+        )
+        self.assertIsNotNone(hidden_task, "Expected at least one hidden developer task in interface")
+        hidden_name = hidden_task["name"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            cfg_path = self._write_temp_config(
+                fake_root,
+                [{"id": "t1", "taskName": hidden_name, "enabled": False, "optionValues": {}}],
+            )
+            with (
+                mock.patch.object(mcp_server, "ROOT", fake_root),
+                mock.patch.object(mcp_server, "CONFIG", cfg_path),
+                mock.patch.object(mcp_server, "BACKUPS", fake_root / "config" / "ai-backups"),
+                mock.patch.object(mcp_server, "ALLOW_WRITE", True),
+                mock.patch.object(mcp_server, "running", return_value=False),
+                mock.patch.object(mcp_server, "load_interface", return_value=interface),
+            ):
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.set_task_enabled({"page": "默认", "task": hidden_name, "enabled": True})
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.set_task_enabled({"page": "默认", "task": hidden_name, "enabled": False})
+                if hidden_task.get("option"):
+                    opt = hidden_task["option"][0]
+                    with self.assertRaises(mcp_server.ToolError):
+                        mcp_server.set_task_option(
+                            {"page": "默认", "task": hidden_name, "option": opt, "value": True}
+                        )
+                else:
+                    # Even without options, hidden task must be rejected before checking options.
+                    with self.assertRaises(mcp_server.ToolError) as ctx:
+                        mcp_server.set_task_option(
+                            {"page": "默认", "task": hidden_name, "option": "any", "value": True}
+                        )
+                    self.assertIn("没有任务", str(ctx.exception))
+
+    def test_developer_only_tasks_are_omitted_and_blocked(self):
+        interface = mcp_server.load_interface()
+        dev_task = next(
+            (task for task in interface["tasks"] if task["name"] == "daily_routine"),
+            None,
+        )
+        self.assertIsNotNone(dev_task, "Expected daily_routine in interface tasks")
+        self.assertTrue(dev_task.get("developer_only"))
+
+        visible_task = next(
+            (task for task in interface["tasks"] if mcp_server.visible(task)),
+            None,
+        )
+        self.assertIsNotNone(visible_task, "Expected at least one visible task in interface")
+        hidden_group_task = next(
+            (
+                task
+                for task in interface["tasks"]
+                if mcp_server.HIDDEN_GROUPS.intersection(task.get("group", []))
+            ),
+            None,
+        )
+        self.assertIsNotNone(hidden_group_task)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            cfg_path = self._write_temp_config(
+                fake_root,
+                [
+                    {"id": "t1", "taskName": "daily_routine", "enabled": False, "optionValues": {}},
+                    {"id": "t2", "taskName": hidden_group_task["name"], "enabled": True, "optionValues": {}},
+                    {"id": "t3", "taskName": visible_task["name"], "enabled": True, "optionValues": {}},
+                ],
+            )
+            with (
+                mock.patch.object(mcp_server, "ROOT", fake_root),
+                mock.patch.object(mcp_server, "CONFIG", cfg_path),
+                mock.patch.object(mcp_server, "BACKUPS", fake_root / "config" / "ai-backups"),
+                mock.patch.object(mcp_server, "ALLOW_WRITE", True),
+                mock.patch.object(mcp_server, "running", return_value=False),
+                mock.patch.object(mcp_server, "load_interface", return_value=interface),
+            ):
+                listed_names = {item["name"] for item in mcp_server.list_tasks({})}
+                self.assertNotIn("daily_routine", listed_names)
+                self.assertIn(visible_task["name"], listed_names)
+
+                status = mcp_server.get_setup_status({})
+                status_task_names = [t["task"] for t in status["pages"][0]["tasks"]]
+                self.assertEqual(status_task_names, [visible_task["name"]])
+
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.get_task_options({"task": "daily_routine"})
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.add_task({"page": "默认", "task": "daily_routine"})
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.set_task_enabled({"page": "默认", "task": "daily_routine", "enabled": True})
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.set_task_enabled({"page": "默认", "task": "daily_routine", "enabled": False})
+                opt = (dev_task.get("option") or ["any"])[0]
+                with self.assertRaises(mcp_server.ToolError):
+                    mcp_server.set_task_option(
+                        {"page": "默认", "task": "daily_routine", "option": opt, "value": True}
+                    )
+
+    def test_visible_task_can_be_added_toggled_and_configured_when_stopped(self):
+        interface = mcp_server.load_interface()
+        chosen_task = None
+        chosen_opt = None
+        chosen_value = None
+        for task in interface["tasks"]:
+            if not mcp_server.visible(task):
+                continue
+            for opt_key in task.get("option", []):
+                opt_def = interface["options"].get(opt_key) or {}
+                kind = opt_def.get("type", "select")
+                if kind == "switch":
+                    chosen_task, chosen_opt, chosen_value = task["name"], opt_key, True
+                    break
+                if kind == "select" and opt_def.get("cases"):
+                    chosen_task = task["name"]
+                    chosen_opt = opt_key
+                    chosen_value = opt_def["cases"][0]["name"]
+                    break
+            if chosen_task:
+                break
+        self.assertIsNotNone(chosen_task, "Expected a visible task with a switch or select option")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_root = Path(tmp)
+            cfg_path = self._write_temp_config(fake_root, [])
+            with (
+                mock.patch.object(mcp_server, "ROOT", fake_root),
+                mock.patch.object(mcp_server, "CONFIG", cfg_path),
+                mock.patch.object(mcp_server, "BACKUPS", fake_root / "config" / "ai-backups"),
+                mock.patch.object(mcp_server, "ALLOW_WRITE", True),
+                mock.patch.object(mcp_server, "running", return_value=False),
+                mock.patch.object(mcp_server, "load_interface", return_value=interface),
+            ):
+                add_res = mcp_server.add_task({"page": "默认", "task": chosen_task})
+                self.assertEqual(add_res["task"], chosen_task)
+
+                toggle_res = mcp_server.set_task_enabled(
+                    {"page": "默认", "task": chosen_task, "enabled": False}
+                )
+                self.assertFalse(toggle_res["enabled"])
+
+                opt_res = mcp_server.set_task_option(
+                    {"page": "默认", "task": chosen_task, "option": chosen_opt, "value": chosen_value}
+                )
+                self.assertEqual(opt_res["option"], chosen_opt)
+
+                saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+                saved_task = saved["instances"][0]["tasks"][0]
+                self.assertEqual(saved_task["taskName"], chosen_task)
+                self.assertFalse(saved_task["enabled"])
+                self.assertIn(chosen_opt, saved_task["optionValues"])
+
+    def test_linux_running_skips_per_pid_oserror_without_blocking_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            p_vanished = proc_root / "1001"
+            p_vanished.mkdir()
+            # No comm/cmdline files inside p_vanished -> FileNotFoundError (OSError)
+
+            p_denied = proc_root / "1002"
+            p_denied.mkdir()
+            (p_denied / "comm").write_text("python3\n", encoding="utf-8")
+            (p_denied / "cmdline").write_bytes(b"/usr/bin/python3\x00")
+
+            p_app = proc_root / "1003"
+            p_app.mkdir()
+            (p_app / "comm").write_text("MaaPetit\n", encoding="utf-8")
+            (p_app / "cmdline").write_bytes(b"/opt/MaaPetit/MaaPetit\x00")
+
+            orig_read_text = Path.read_text
+
+            def flaky_read_text(self_path, *args, **kwargs):
+                if self_path.parent.name == "1002":
+                    raise PermissionError("simulated /proc/1002/comm EACCES")
+                return orig_read_text(self_path, *args, **kwargs)
+
+            with (
+                mock.patch.object(mcp_server.os, "name", "posix"),
+                mock.patch.object(mcp_server.sys, "platform", "linux"),
+                mock.patch.object(mcp_server, "_PROC_ROOT", proc_root, create=True),
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=flaky_read_text),
+            ):
+                self.assertTrue(mcp_server.running())
+
+            # Remove the app PID; remaining vanished/denied PIDs must not cause false positive.
+            (p_app / "comm").unlink()
+            (p_app / "cmdline").unlink()
+            p_app.rmdir()
+
+            with (
+                mock.patch.object(mcp_server.os, "name", "posix"),
+                mock.patch.object(mcp_server.sys, "platform", "linux"),
+                mock.patch.object(mcp_server, "_PROC_ROOT", proc_root, create=True),
+                mock.patch.object(Path, "read_text", autospec=True, side_effect=flaky_read_text),
+            ):
+                self.assertFalse(mcp_server.running())
+
+    def test_linux_running_detects_app_process_via_proc_and_allows_write_when_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp)
+            # Another unrelated process
+            p_other = proc_root / "2001"
+            p_other.mkdir()
+            (p_other / "comm").write_text("python3\n", encoding="utf-8")
+            (p_other / "cmdline").write_bytes(b"/usr/bin/python3\x00ai/mcp_server.py\x00")
+
+            with (
+                mock.patch.object(mcp_server.os, "name", "posix"),
+                mock.patch.object(mcp_server.sys, "platform", "linux"),
+                mock.patch.object(mcp_server, "_PROC_ROOT", proc_root, create=True),
+            ):
+                self.assertFalse(mcp_server.running())
+
+            # App binary running as `mxu`
+            p_app = proc_root / "2002"
+            p_app.mkdir()
+            (p_app / "comm").write_text("mxu\n", encoding="utf-8")
+            (p_app / "cmdline").write_bytes(b"/opt/MaaPetit/mxu\x00")
+
+            with (
+                mock.patch.object(mcp_server.os, "name", "posix"),
+                mock.patch.object(mcp_server.sys, "platform", "linux"),
+                mock.patch.object(mcp_server, "_PROC_ROOT", proc_root, create=True),
+            ):
+                self.assertTrue(mcp_server.running())
+
+        # Missing /proc fails closed (safe default: treat as running)
+        missing_proc = Path(tmp) / "nonexistent-proc"
+        with (
+            mock.patch.object(mcp_server.os, "name", "posix"),
+            mock.patch.object(mcp_server.sys, "platform", "linux"),
+            mock.patch.object(mcp_server, "_PROC_ROOT", missing_proc, create=True),
+        ):
+            self.assertTrue(mcp_server.running())
+
+
 if __name__ == "__main__":
     unittest.main()
