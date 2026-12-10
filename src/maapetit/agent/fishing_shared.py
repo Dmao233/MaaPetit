@@ -57,6 +57,7 @@ class FishingRuntimeHooks:
 
 
 DEFAULT_HOOKS = FishingRuntimeHooks()
+_HOOK_FIELD_NAMES = frozenset(f.name for f in fields(FishingRuntimeHooks))
 
 
 def _resolve_hooks(hooks: FishingRuntimeHooks | None) -> FishingRuntimeHooks:
@@ -585,8 +586,16 @@ class BaseFishingAction(CustomAction):
 
     @classmethod
     def _runtime_hooks(cls) -> FishingRuntimeHooks:
-        mod = sys.modules.get(cls.__module__)
-        return FishingRuntimeHooks.from_namespace(vars(mod)) if mod is not None else DEFAULT_HOOKS
+        for base in reversed(cls.__mro__):
+            if base is BaseFishingAction or not issubclass(base, BaseFishingAction):
+                continue
+            mod = sys.modules.get(base.__module__)
+            if mod is None:
+                continue
+            ns = vars(mod)
+            if any(name in ns for name in _HOOK_FIELD_NAMES):
+                return FishingRuntimeHooks.from_namespace(ns)
+        return DEFAULT_HOOKS
 
     @staticmethod
     def _is_zero_hunger(food_vision: FoodVision, frame: Any) -> bool:

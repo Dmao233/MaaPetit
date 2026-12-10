@@ -694,7 +694,11 @@ class FishingAction(BaseFishingAction):
                         new_catch_log_suffix="，自动关闭气泡",
                         hooks=spot_hooks,
                     )
-                    if settled.outcome == "stopped" or runtime.stopped:
+                    if settled.outcome == "stopped":
+                        catches += 1
+                        new_catches += 1
+                        if cast_is_gold:
+                            gold_catches += 1
                         stop_reason = "手动停止"
                         return False
                     if settled.outcome == "caught":

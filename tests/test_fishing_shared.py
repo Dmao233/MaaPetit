@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import fields
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -376,6 +378,141 @@ class FishingSharedTests(unittest.TestCase):
         )
         self.assertEqual((ok, eats), (True, 0))
         self.assertFalse(action._last_ensure_stamina_released)
+
+    def test_action_modules_expose_runtime_hooks_and_subclass_mro_lookup(self) -> None:
+        all_hook_names = {f.name for f in fields(fs.FishingRuntimeHooks)}
+        module_expectations = (
+            (f_mod, f_mod.FishingAction, all_hook_names - {"relative_camera"}),
+            (cf_mod, cf_mod.CoastalFishingAction, all_hook_names),
+            (bf_mod, bf_mod.BazaarBridgeFishingAction, all_hook_names),
+        )
+        for mod, action_cls, expected_names in module_expectations:
+            hooks = action_cls._runtime_hooks()
+            for name in sorted(expected_names):
+                self.assertTrue(
+                    hasattr(mod, name),
+                    f"{mod.__name__} missing runtime hook attribute {name!r}",
+                )
+                attr = getattr(mod, name)
+                self.assertTrue(callable(attr), f"{mod.__name__}.{name} is not callable")
+                self.assertIs(getattr(hooks, name), attr)
+
+            # Subclass defined in a test module must still resolve patches on the action's module.
+            sub_cls = type(f"_TestSub{action_cls.__name__}", (action_cls,), {})
+            sentinel = lambda *_a, **_kw: ("patched", 0, None)
+            with patch.object(mod, "perform_safe_eat", sentinel):
+                self.assertIs(sub_cls._runtime_hooks().perform_safe_eat, sentinel)
+
+    def test_spot_fishing_stop_during_settlement_preserves_catch_accounting(self) -> None:
+        class _SpotFakeAdapter(_FakeAdapter):
+            capture_requires_foreground = False
+
+            def wait(self, _sec: float, *, restore: bool = False) -> None:
+                pass
+
+        class _SpotFakeRuntime(_FakeRuntime):
+            display_profile = f_mod.DisplayProfile.WINDOWED
+            capture_vertical_scale = 1.0
+
+            def __init__(self):
+                super().__init__(["f0"])
+                self._adapter = _SpotFakeAdapter()
+
+            def _foreground_input(self):
+                return self._adapter
+
+            def diagnostic(self, *_a, **_kw) -> None:
+                pass
+
+            def press_key(self, *_a, **_kw) -> None:
+                pass
+
+        class _FakeStatsTracker:
+            def __init__(self, *_a, **_kw):
+                self.fish_rarity: dict[str, str] = {}
+                self.recorded: list[tuple[str | None, dict]] = []
+                self.finished: dict | None = None
+
+            def record_catch(self, name, **kw) -> None:
+                self.recorded.append((name, kw))
+
+            def finish(self, **kw) -> None:
+                self.finished = {**kw, "fish": Counter(kw["fish"])}
+
+        for reel_outcome, expected_fish, expect_record_catch in (
+            ("caught", "星光鱼", True),
+            ("new_catch", "蓝鳍鱼", False),
+        ):
+            with self.subTest(reel_outcome=reel_outcome):
+                rt = _SpotFakeRuntime()
+                tracker = _FakeStatsTracker()
+                vision = SimpleNamespace(bite_ready=True, tool_tab_ready=False, rod_action_ready=False)
+                coastal_vision = SimpleNamespace(reticle_ready=False)
+                food_vision = SimpleNamespace(ready=False)
+                detector = SimpleNamespace(detect=lambda _f: None)
+                net_ok = SimpleNamespace(fatal=False, recovered=False, status="ok", message="")
+                net_guard = SimpleNamespace(check_and_recover=lambda *_a, **_kw: net_ok)
+                bite_res = fs.BiteWaitResult(
+                    "bite",
+                    bite_hit=SimpleNamespace(scale=1.0, cc_score=0.95, sq_score=0.05),
+                    frame="f_bite",
+                )
+                reel_res = SimpleNamespace(
+                    outcome=reel_outcome,
+                    red_events=1,
+                    dialogue_frame="f_dlg",
+                    catch_toast_frames=("f_toast",),
+                    toast_detected=True,
+                )
+
+                def _recognize_and_stop(*_a, **_kw):
+                    rt.stopped = True
+                    return SimpleNamespace(name=expected_fish, is_radiant=False)
+
+                def _finish_dialogue_and_stop(*_a, harvest_counts=None, **_kw):
+                    if harvest_counts is not None:
+                        harvest_counts[expected_fish] += 1
+                    rt.stopped = True
+                    return SimpleNamespace(name=expected_fish, is_radiant=True)
+
+                argv = SimpleNamespace(
+                    node_name="Fishing",
+                    custom_action_param=json.dumps(
+                        {"max_casts": 5, "auto_aim": False, "auto_eat": False, "record_harvest": True}
+                    ),
+                )
+                with (
+                    patch.object(f_mod, "Runtime", return_value=rt),
+                    patch.object(f_mod, "FishingVision", return_value=vision),
+                    patch.object(f_mod, "CoastalVision", return_value=coastal_vision),
+                    patch.object(f_mod, "CoastalAdaptiveTracker", return_value=SimpleNamespace()),
+                    patch.object(f_mod, "DialogueDetector", return_value=detector),
+                    patch.object(f_mod, "FoodVision", return_value=food_vision),
+                    patch.object(f_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *_a, **_kw: None)),
+                    patch.object(f_mod.NetworkReconnectGuard, "from_context", return_value=net_guard),
+                    patch.object(f_mod, "FishingSessionTracker", return_value=tracker),
+                    patch.object(f_mod, "has_fishing_social_popup", return_value=False),
+                    patch.object(f_mod, "_set_left_hold"),
+                    patch.object(f_mod, "_shared_confirm_cast_entered", return_value=fs.CastConfirmResult("confirmed", "f_cast")),
+                    patch.object(f_mod, "_shared_wait_for_bite", return_value=bite_res),
+                    patch.object(f_mod, "run_reel_loop", return_value=reel_res),
+                    patch.object(f_mod, "is_line_snap_after_reel", return_value=False),
+                    patch.object(f_mod, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),
+                    patch.object(f_mod, "recognize_catch_info", side_effect=_recognize_and_stop),
+                    patch.object(f_mod, "finish_catch_dialogue", side_effect=_finish_dialogue_and_stop),
+                    patch("maapetit.agent.telemetry.record_task_metrics"),
+                ):
+                    result = f_mod.FishingAction().run(object(), argv)
+
+                self.assertFalse(result)
+                self.assertIsNotNone(tracker.finished)
+                self.assertEqual(tracker.finished["status"], "stopped")
+                self.assertEqual(tracker.finished["catches"], 1)
+                self.assertEqual(dict(tracker.finished["fish"]), {expected_fish: 1})
+                self.assertEqual(tracker.finished["catches"], sum(tracker.finished["fish"].values()))
+                if expect_record_catch:
+                    self.assertEqual(len(tracker.recorded), 1)
+                    self.assertEqual(tracker.recorded[0][0], expected_fish)
 
 
 if __name__ == "__main__":
