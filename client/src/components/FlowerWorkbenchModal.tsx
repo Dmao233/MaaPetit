@@ -947,7 +947,7 @@ export function FlowerWorkbenchModal({ open, onClose, initialTarget = null, onJu
                       effectiveQuantityMode !== 'unlimited' && (
                         <label className="inline-flex items-center gap-1.5 text-xs text-text-secondary" title={t('flowerWorkbench.quantityLimitHint', { min: MIN_MAX_FLOWER_COUNT, max: MAX_MAX_FLOWER_COUNT })}>
                           <span className="font-medium">{t('flowerWorkbench.quantityLimitLabel')}</span>
-                          <WorkbenchNumberInput value={maxFlowerCount} min={MIN_MAX_FLOWER_COUNT} max={MAX_MAX_FLOWER_COUNT} ariaLabel={t('flowerWorkbench.quantityLimitLabel')} onCommit={handleCommitMaxFlowerCount} className="w-16" />
+                          <WorkbenchNumberInput value={maxFlowerCount} min={MIN_MAX_FLOWER_COUNT} max={MAX_MAX_FLOWER_COUNT} ariaLabel={t('flowerWorkbench.quantityLimitLabel')} onDraftChange={setMaxFlowerCount} onCommit={handleCommitMaxFlowerCount} className="w-16" />
                           {unitShort && <span>{unitShort}</span>}
                         </label>
                       )

@@ -450,11 +450,12 @@ export function WorkbenchStepper({
 }
 
 export function WorkbenchNumberInput({
-  value, min, max, onCommit, ariaLabel, className,
+  value, min, max, onDraftChange, onCommit, ariaLabel, className,
 }: {
   value: number;
   min: number;
   max: number;
+  onDraftChange?: (next: number) => void;
   onCommit: (next: number) => void;
   ariaLabel: string;
   className?: string;
@@ -466,7 +467,7 @@ export function WorkbenchNumberInput({
     const parsed = Number.parseInt(raw, 10);
     const next = Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : value;
     setDraft(String(next));
-    if (next !== value) onCommit(next);
+    if (onDraftChange || next !== value) onCommit(next);
   };
 
   return (
@@ -481,7 +482,9 @@ export function WorkbenchNumberInput({
         const raw = e.target.value;
         setDraft(raw);
         const parsed = Number.parseInt(raw, 10);
-        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) onCommit(parsed);
+        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          (onDraftChange ?? onCommit)(parsed);
+        }
       }}
       onBlur={() => commit(draft)}
       onKeyDown={(e) => { if (e.key === 'Enter') { commit(draft); e.currentTarget.blur(); } }}
