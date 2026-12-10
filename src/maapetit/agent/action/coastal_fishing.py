@@ -805,6 +805,7 @@ class CoastalFishingAction(BaseFishingAction):
         self._last_catch_info: tuple[str | None, str | None, tuple[int, int, int] | None] = (None, None, None)
         self._last_catch_radiant = False
         self._last_catch_new = False
+        self._last_catch_stopped = False
         self._last_network_error = ""
 
         no_nearby_fish_streak = 0
@@ -858,6 +859,7 @@ class CoastalFishingAction(BaseFishingAction):
         self._last_catch_info = res.last_catch_info
         self._last_catch_radiant = res.last_catch_radiant
         self._last_catch_new = res.last_catch_new
+        self._last_catch_stopped = res.stopped
         return (res.outcome, res.frame)
 
     @staticmethod
@@ -3822,8 +3824,10 @@ class CoastalFishingAction(BaseFishingAction):
                                 else:
                                     if outcome != "cancelled":
                                         casts += 1
-                                    if outcome == "stopped" or runtime.stopped:
+                                    if outcome == "stopped" or (runtime.stopped and outcome != "caught"):
                                         return False
+                                    if outcome == "caught" and (getattr(self, "_last_catch_stopped", False) or runtime.stopped):
+                                        break
                                     aim_extra_meta = {
                                         "target_quality": target_quality,
                                         "cast_strategy": cast_strategy.key,
@@ -3872,7 +3876,7 @@ class CoastalFishingAction(BaseFishingAction):
                             place_warned = False
                             stall_ticks = 0
                             lost_coast_ticks = 0
-                            if outcome == "stopped" or runtime.stopped:
+                            if outcome == "stopped" or (runtime.stopped and outcome != "caught"):
                                 return False
                             if outcome == "network_failed":
                                 network_error_reason = self._last_network_error or "网络断线重连失败"
@@ -3962,6 +3966,9 @@ class CoastalFishingAction(BaseFishingAction):
                                     meta={"target_quality": target_quality, "turnarounds": turnarounds},
                                 )
                                 stats_tracker.flush(force=True)
+                                if getattr(self, "_last_catch_stopped", False) or runtime.stopped:
+                                    stop_reason = "手动停止"
+                                    return False
                             elif outcome == "escaped":
                                 escaped += 1
                                 # Fish swam away: brief cooldown so if it is still nearby we can re-aim quickly.

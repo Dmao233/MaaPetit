@@ -586,6 +586,7 @@ class BazaarBridgeFishingAction(BaseFishingAction):
     ) -> tuple[str, np.ndarray | None]:
         """Confirm cast and reel in, returning a frame when recovery or recasting is possible."""
         self._last_network_error = ""
+        self._last_catch_stopped = False
         never_close_streak = 0
         swimming_away_streak = 0
         late_empty_streak = 0
@@ -670,6 +671,7 @@ class BazaarBridgeFishingAction(BaseFishingAction):
             hooks=self._runtime_hooks(),
         )
         self._last_network_error = res.network_error
+        self._last_catch_stopped = res.stopped
         if res.outcome == "caught":
             self._last_catch_info = res.last_catch_info
             self._last_catch_radiant = res.last_catch_radiant
@@ -985,6 +987,7 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                     self._last_catch_info = (None, None, None)
                     self._last_catch_radiant = False
                     self._last_catch_new = False
+                    self._last_catch_stopped = False
                     outcome, recovery_frame = self._finish_cast_and_reel(
                         runtime,
                         adapter,
@@ -1066,7 +1069,7 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                     runtime.log(f"{spot_label}补抛前检测到其他玩家已出竿，前往下一个点位。")
                     return ("avoided", catches_added, casts_added, eats_added)
 
-            if outcome == "stopped" or runtime.stopped:
+            if outcome == "stopped" or (runtime.stopped and outcome != "caught"):
                 return ("stopped", catches_added, casts_added, eats_added)
             if outcome in ("network_failed", "network_recovered"):
                 return (outcome, catches_added, casts_added, eats_added)
@@ -1140,6 +1143,8 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                     )
                     stats_tracker.flush(force=True)
                 consecutive_misses = 0
+                if getattr(self, "_last_catch_stopped", False) or runtime.stopped:
+                    return ("stopped", catches_added, casts_added, eats_added)
             else:
                 if stats is not None:
                     if outcome == "escaped":

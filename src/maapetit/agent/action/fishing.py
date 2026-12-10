@@ -694,13 +694,6 @@ class FishingAction(BaseFishingAction):
                         new_catch_log_suffix="，自动关闭气泡",
                         hooks=spot_hooks,
                     )
-                    if settled.outcome == "stopped":
-                        catches += 1
-                        new_catches += 1
-                        if cast_is_gold:
-                            gold_catches += 1
-                        stop_reason = "手动停止"
-                        return False
                     if settled.outcome == "caught":
                         caught_name, catch_rarity, catch_badge_bgr = settled.last_catch_info
                         catches += 1
@@ -730,9 +723,15 @@ class FishingAction(BaseFishingAction):
                             eats=eats,
                             timeouts=bite_timeouts + reel_failures,
                         )
+                        if settled.stopped or runtime.stopped:
+                            stop_reason = "手动停止"
+                            return False
                     else:
                         _flush_cast_samples("snapped")
                         reel_failures += 1
+                        if settled.stopped or runtime.stopped:
+                            stop_reason = "手动停止"
+                            return False
                 elif reel_outcome == "focus_lost":
                     _flush_cast_samples(reel_outcome)
                     reel_failures += 1

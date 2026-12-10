@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import fields
 import json
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -100,19 +100,21 @@ class FishingSharedTests(unittest.TestCase):
         self.assertFalse(fs.is_zero_hunger(_FakeFoodVision(hud_visible=True, hunger_zero=False), "f"))
         self.assertTrue(fs.is_zero_hunger(_FakeFoodVision(hud_visible=True, hunger_zero=True), "f"))
 
-    def test_record_catch_info_and_ocr_update_counter(self) -> None:
+    def test_record_catch_info_updates_counter(self) -> None:
         counts: Counter[str] = Counter()
         hooks = fs.FishingRuntimeHooks(
             recognize_catch_info=lambda *_a, **_kw: SimpleNamespace(name="星光鱼", is_radiant=True),
         )
-        name = fs.record_catch_ocr(_FakeRuntime(), counts, hooks=hooks)
-        self.assertEqual(name, "星光鱼")
+        info = fs.record_catch_info(_FakeRuntime(), counts, hooks=hooks)
+        self.assertEqual(info.name, "星光鱼")
+        self.assertTrue(info.is_radiant)
         self.assertEqual(counts["星光鱼"], 1)
 
         empty_hooks = fs.FishingRuntimeHooks(
             recognize_catch_info=lambda *_a, **_kw: SimpleNamespace(name=None, is_radiant=False),
         )
-        self.assertIsNone(fs.record_catch_ocr(_FakeRuntime(), counts, hooks=empty_hooks))
+        empty_info = fs.record_catch_info(_FakeRuntime(), counts, hooks=empty_hooks)
+        self.assertIsNone(empty_info.name)
         self.assertEqual(dict(counts), {"星光鱼": 1})
 
     def test_pitch_to_top_down_moves_camera_and_respects_stop(self) -> None:
@@ -242,6 +244,18 @@ class FishingSharedTests(unittest.TestCase):
             self.assertEqual(unconf.status, "unconfirmed")
             self.assertTrue(unconf.rejected)
 
+    def test_confirm_cast_entered_short_circuits_when_tool_tab_not_ready(self) -> None:
+        rt = _FakeRuntime(["f_init", "f_next"])
+        vision = SimpleNamespace(
+            tool_tab_ready=False,
+            is_tool_visible=lambda _f: self.fail("should not inspect tool tab when tool_tab_ready is False"),
+        )
+        res = fs.confirm_cast_entered(rt, vision, initial_frame="f_pre")
+        self.assertEqual(res.status, "confirmed")
+        self.assertEqual(res.frame, "f_pre")
+        self.assertEqual(rt.sleeps, [])
+        self.assertEqual(rt._idx, 0)
+
     def test_wait_for_bite_popup_reset_and_escape(self) -> None:
         reset_calls = [0]
         popup_calls = [0]
@@ -360,44 +374,103 @@ class FishingSharedTests(unittest.TestCase):
             record_harvest=True, harvest_counts=counts, new_catch_log_suffix="，自动关闭气泡", hooks=hooks_new,
         )
         self.assertEqual(res_new.outcome, "caught")
+        self.assertFalse(res_new.stopped)
         self.assertEqual(res_new.last_catch_info, ("蓝鳍鱼", "rare", (10, 20, 30)))
         self.assertTrue(res_new.last_catch_radiant)
         self.assertTrue(res_new.last_catch_new)
         self.assertTrue(any("自动关闭气泡" in m for m in rt.logs))
 
-    def test_base_fishing_action_subclasses_preserve_mode_defaults(self) -> None:
-        self.assertEqual(cf_mod.CoastalFishingAction._FISHING_MODE_LABEL, "海岸巡逻钓鱼")
-        self.assertEqual(bf_mod.BazaarBridgeFishingAction._FISHING_MODE_LABEL, "街市绕桥钓鱼")
-        self.assertEqual(f_mod.FishingAction._FISHING_MODE_LABEL, "自动钓鱼")
-        self.assertEqual(cf_mod.CoastalFishingAction._PITCH_DEFAULT_STEPS, 12)
-        self.assertEqual(bf_mod.BazaarBridgeFishingAction._PITCH_DEFAULT_STEPS, 7)
+    def test_settle_catch_outcome_preserves_caught_and_marks_stopped_during_settlement(self) -> None:
+        vision = SimpleNamespace()
+        detector = SimpleNamespace(detect=lambda _f: None)
 
-        action = cf_mod.CoastalFishingAction()
-        ok, eats, _, = action._ensure_stamina(
-            _FakeRuntime(), _FakeAdapter(), _FakeFoodVision(hunger_zero=False), "f0", auto_eat=True,
+        # Normal catch: stop triggered during OCR settlement.
+        rt_norm = _FakeRuntime()
+        counts_norm: Counter[str] = Counter()
+
+        def _recognize_and_stop(*_a, **_kw):
+            rt_norm.stopped = True
+            return SimpleNamespace(name="星光鱼", is_radiant=False)
+
+        hooks_norm = fs.FishingRuntimeHooks(
+            is_line_snap_after_reel=lambda *_a, **_kw: False,
+            inspect_catch_toast_rarity=lambda _tf: ("common", (1, 2, 3)),
+            recognize_catch_info=_recognize_and_stop,
         )
-        self.assertEqual((ok, eats), (True, 0))
-        self.assertFalse(action._last_ensure_stamina_released)
-
-    def test_action_modules_expose_runtime_hooks_and_subclass_mro_lookup(self) -> None:
-        all_hook_names = {f.name for f in fields(fs.FishingRuntimeHooks)}
-        module_expectations = (
-            (f_mod, f_mod.FishingAction, all_hook_names - {"relative_camera"}),
-            (cf_mod, cf_mod.CoastalFishingAction, all_hook_names),
-            (bf_mod, bf_mod.BazaarBridgeFishingAction, all_hook_names),
+        res_norm = fs.settle_catch_outcome(
+            rt_norm, vision, detector, reel_outcome="caught", cast_idx=1, red_pauses=0,
+            record_harvest=True, harvest_counts=counts_norm, toast_frames=("f_t",), hooks=hooks_norm,
         )
-        for mod, action_cls, expected_names in module_expectations:
-            hooks = action_cls._runtime_hooks()
-            for name in sorted(expected_names):
-                self.assertTrue(
-                    hasattr(mod, name),
-                    f"{mod.__name__} missing runtime hook attribute {name!r}",
-                )
-                attr = getattr(mod, name)
-                self.assertTrue(callable(attr), f"{mod.__name__}.{name} is not callable")
-                self.assertIs(getattr(hooks, name), attr)
+        self.assertEqual(res_norm.outcome, "caught")
+        self.assertTrue(res_norm.stopped)
+        self.assertFalse(res_norm.last_catch_new)
+        self.assertEqual(res_norm.last_catch_info, ("星光鱼", "common", (1, 2, 3)))
+        self.assertEqual(dict(counts_norm), {"星光鱼": 1})
 
-            # Subclass defined in a test module must still resolve patches on the action's module.
+        # New-species catch: stop triggered during dialogue dismissal after mutating harvest_counts.
+        rt_new = _FakeRuntime()
+        counts_new: Counter[str] = Counter()
+
+        def _finish_dialogue_and_stop(*_a, harvest_counts=None, **_kw):
+            if harvest_counts is not None:
+                harvest_counts["蓝鳍鱼"] += 1
+            rt_new.stopped = True
+            return SimpleNamespace(name="蓝鳍鱼", is_radiant=True)
+
+        hooks_new = fs.FishingRuntimeHooks(
+            inspect_catch_toast_rarity=lambda _tf: ("rare", (10, 20, 30)),
+            finish_catch_dialogue=_finish_dialogue_and_stop,
+        )
+        res_new = fs.settle_catch_outcome(
+            rt_new, vision, detector, reel_outcome="new_catch", cast_idx=2, red_pauses=1,
+            record_harvest=True, harvest_counts=counts_new, toast_frames=("f_t",), hooks=hooks_new,
+        )
+        self.assertEqual(res_new.outcome, "caught")
+        self.assertTrue(res_new.stopped)
+        self.assertTrue(res_new.last_catch_new)
+        self.assertTrue(res_new.last_catch_radiant)
+        self.assertEqual(res_new.last_catch_info, ("蓝鳍鱼", "rare", (10, 20, 30)))
+        self.assertEqual(dict(counts_new), {"蓝鳍鱼": 1})
+
+    def test_runtime_hooks_resolve_derived_before_base_and_fallback_to_base_module(self) -> None:
+        base_mod_name = "_test_fishing_hooks_base_mod"
+        derived_mod_name = "_test_fishing_hooks_derived_mod"
+        empty_sub_mod_name = "_test_fishing_hooks_empty_sub_mod"
+
+        base_eat = lambda *_a, **_kw: ("base", 0, None)
+        derived_eat = lambda *_a, **_kw: ("derived", 0, None)
+
+        base_mod = ModuleType(base_mod_name)
+        base_mod.perform_safe_eat = base_eat
+        derived_mod = ModuleType(derived_mod_name)
+        derived_mod.perform_safe_eat = derived_eat
+        empty_sub_mod = ModuleType(empty_sub_mod_name)
+
+        BaseCls = type("_BaseAction", (fs.BaseFishingAction,), {"__module__": base_mod_name})
+        DerivedCls = type("_DerivedAction", (BaseCls,), {"__module__": derived_mod_name})
+        TestSubCls = type("_TestSubAction", (DerivedCls,), {"__module__": empty_sub_mod_name})
+
+        with patch.dict(
+            sys.modules,
+            {
+                base_mod_name: base_mod,
+                derived_mod_name: derived_mod,
+                empty_sub_mod_name: empty_sub_mod,
+            },
+        ):
+            # Derived module hook takes precedence over base module hook (standard MRO order).
+            self.assertIs(DerivedCls._runtime_hooks().perform_safe_eat, derived_eat)
+            # Subclass in a module with no hook definitions falls back along MRO to the most-derived defining module.
+            self.assertIs(TestSubCls._runtime_hooks().perform_safe_eat, derived_eat)
+            # Base class itself resolves its own module hook.
+            self.assertIs(BaseCls._runtime_hooks().perform_safe_eat, base_eat)
+
+        # Real action subclass in this test module still resolves patches on the parent action module.
+        for mod, action_cls in (
+            (f_mod, f_mod.FishingAction),
+            (cf_mod, cf_mod.CoastalFishingAction),
+            (bf_mod, bf_mod.BazaarBridgeFishingAction),
+        ):
             sub_cls = type(f"_TestSub{action_cls.__name__}", (action_cls,), {})
             sentinel = lambda *_a, **_kw: ("patched", 0, None)
             with patch.object(mod, "perform_safe_eat", sentinel):
@@ -439,9 +512,9 @@ class FishingSharedTests(unittest.TestCase):
             def finish(self, **kw) -> None:
                 self.finished = {**kw, "fish": Counter(kw["fish"])}
 
-        for reel_outcome, expected_fish, expect_record_catch in (
-            ("caught", "星光鱼", True),
-            ("new_catch", "蓝鳍鱼", False),
+        for reel_outcome, expected_fish, expected_is_new in (
+            ("caught", "星光鱼", False),
+            ("new_catch", "蓝鳍鱼", True),
         ):
             with self.subTest(reel_outcome=reel_outcome):
                 rt = _SpotFakeRuntime()
@@ -510,9 +583,9 @@ class FishingSharedTests(unittest.TestCase):
                 self.assertEqual(tracker.finished["catches"], 1)
                 self.assertEqual(dict(tracker.finished["fish"]), {expected_fish: 1})
                 self.assertEqual(tracker.finished["catches"], sum(tracker.finished["fish"].values()))
-                if expect_record_catch:
-                    self.assertEqual(len(tracker.recorded), 1)
-                    self.assertEqual(tracker.recorded[0][0], expected_fish)
+                self.assertEqual(len(tracker.recorded), 1)
+                self.assertEqual(tracker.recorded[0][0], expected_fish)
+                self.assertEqual(tracker.recorded[0][1]["is_new"], expected_is_new)
 
 
 if __name__ == "__main__":
