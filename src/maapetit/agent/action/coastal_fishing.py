@@ -95,7 +95,7 @@ from maapetit.agent.fishing_stop import (
     parse_fishing_stop_policy,
 )
 from maapetit.agent.fishing_vision import (
-    BAG_FULL_KEYWORDS,
+    MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
     BiteHit,
     CATCH_TOAST_ROI,
     CENTER_TOAST_ROI,
@@ -103,7 +103,6 @@ from maapetit.agent.fishing_vision import (
     FishingVision,
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
-    REJECT_CAST_KEYWORDS,
     detect_incoming_call_popup,
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
@@ -112,7 +111,6 @@ from maapetit.agent.fishing_vision import (
     format_harvest_summary,
     inspect_catch_toast_rarity,
     is_cast_line_active,
-    is_line_snap_after_reel,
     is_idle_hud,
     is_map_overlay_frame,
     make_idle_hud_ready_fn,
@@ -120,6 +118,7 @@ from maapetit.agent.fishing_vision import (
     finish_catch_dialogue,
     recognize_catch_info,
     recognize_catch_name,
+    recover_unknown_fishing_overlay,
     retract_cast_and_wait,
     retract_if_line_still_active,
     run_reel_loop,
@@ -654,11 +653,8 @@ class _PatrolSprintSync:
 
 
 _COASTAL_CAST_REEL_POLICY = CastReelPolicy(
-    reject_cast_log="本次抛竿提示距离水面过远，恢复巡逻。",
     unconfirmed_cast_log_fmt="第 {cast_idx} 次抛竿未确认入水，恢复巡逻。",
     escaped_retract_log_fmt="第 {cast_idx} 竿落点附近鱼影已游走，提前收竿重寻。",
-    line_snap_log_fmt="第 {cast_idx} 竿检测到断线/脱钩提示，不计入钓获条数。",
-    line_snap_outcome="miss",
     incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}），恢复巡逻。",
     red_line_bounds=COAST_RED_LINE_ROI,
 )
@@ -3175,6 +3171,7 @@ class CoastalFishingAction(BaseFishingAction):
         last_network_check_at = 0.0
         network_guard = NetworkReconnectGuard.from_context(getattr(runtime, "context", context), params=params)
         network_error_reason = ""
+        overlay_blocked = False
         self._last_network_error = ""
         last_pitch_keep_at = task_time.monotonic()
         last_fish_seen_at = last_pitch_keep_at
@@ -3397,11 +3394,12 @@ class CoastalFishingAction(BaseFishingAction):
                         stall_grace_until = task_time.monotonic() + 2.5
                         continue
 
-                # 1. Periodic bag full / rod durability stop guard (scoped to toast ROI to avoid full-screen OCR stalls).
+                # 1. Periodic multiplayer vitality stop guard (scoped to toast ROI to avoid full-screen OCR stalls).
                 if (not patrol_only) and now - last_bag_check_at >= 3.0:
                     last_bag_check_at = now
-                    if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
-                        runtime.log("检测到背包已满或钓具状态提示，海岸巡逻钓鱼安全停止。")
+                    if runtime.find_text(MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
+                        stop_reason = "联机生机值已耗尽"
+                        runtime.log("检测到「联机生机值已耗尽」，海岸巡逻钓鱼安全停止。")
                         break
 
                 # 2. Dismiss lingering catch/dialogue bubble or "还不是很饿" overeat confirmation choice.
@@ -3507,8 +3505,13 @@ class CoastalFishingAction(BaseFishingAction):
                         and detector.detect(rechk) is None
                         and (not is_idle_hud(fishing_vision, rechk) or rechk_popup or blurred_modal_hint)
                     ):
-                        pop_res = dismiss_fishing_blocking_popup(runtime, rechk)
-                        cleared = pop_res[0] if isinstance(pop_res, tuple) else bool(pop_res)
+                        pop_res = dismiss_fishing_blocking_popup(runtime, rechk, defer_monthly_card_with_skip=True)
+                        if isinstance(pop_res, tuple):
+                            cleared, refreshed = pop_res
+                            if refreshed is not None:
+                                rechk = refreshed
+                        else:
+                            cleared = bool(pop_res)
                         if cleared:
                             if not runtime.stopped:
                                 self._pitch_to_top_down(runtime, adapter, steps=2, dy_step=160)
@@ -3569,9 +3572,28 @@ class CoastalFishingAction(BaseFishingAction):
                                         place_warned = False
                                         stall_grace_until = task_time.monotonic() + 2.5
                                         continue
-                                    runtime.log("检测到主界面工具栏持续被遮挡且未匹配已知弹窗，正在继续等待界面恢复……")
                                     if callable(getattr(runtime, "diagnostic", None)):
                                         runtime.diagnostic("coastal_hidden_hud_stuck", "主界面工具栏持续被未知界面遮挡")
+                                    recovered = recover_unknown_fishing_overlay(
+                                        runtime, rechk,
+                                        is_blocked=lambda img: not (
+                                            is_idle_hud(fishing_vision, img)
+                                            or is_cast_line_active(fishing_vision, img)
+                                        ),
+                                    )
+                                    if runtime.stopped:
+                                        return False
+                                    if not recovered:
+                                        overlay_blocked = True
+                                        stop_reason = "页面被阻挡,无法继续运行"
+                                        runtime.log(stop_reason)
+                                        break
+                                    hidden_hud_miss_streak = 0
+                                    hidden_hud_diag_logged = False
+                                    prev_motion_frame = None
+                                    stall_grace_until = task_time.monotonic() + 2.5
+                                    runtime.log("界面已恢复，继续海岸巡逻。", detail=True)
+                                    continue
                                 runtime.sleep(0.25)
                                 continue
                             hidden_hud_miss_streak = 0
@@ -4822,7 +4844,7 @@ class CoastalFishingAction(BaseFishingAction):
                     status=(
                         "stopped"
                         if runtime.stopped
-                        else ("interrupted" if network_error_reason else "completed")
+                        else ("interrupted" if network_error_reason or overlay_blocked else "completed")
                     ),
                     stop_reason=network_error_reason or stop_reason or ("手动停止" if runtime.stopped else ""),
                     casts=casts,
@@ -4862,7 +4884,7 @@ class CoastalFishingAction(BaseFishingAction):
             if runtime.stopped and not patrol_only and casts > 0:
                 runtime.log(_summary("已停止"), after_stop=True)
 
-        if network_error_reason:
+        if network_error_reason or overlay_blocked:
             return False
 
         if pier_shuttle_test:

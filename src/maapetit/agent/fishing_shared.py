@@ -23,7 +23,6 @@ from maapetit.agent.fishing_vision import (
     FishingVision,
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
-    REJECT_CAST_KEYWORDS,
 )
 from maapetit.agent.food_vision import FoodVision
 from maapetit.agent.navigation import controller as _nav_ctrl
@@ -42,7 +41,6 @@ class FishingRuntimeHooks:
     inspect_catch_toast_rarity: Callable[..., tuple[str | None, tuple[int, int, int] | None]] = _fv.inspect_catch_toast_rarity
     is_cast_line_active: Callable[..., bool] = _fv.is_cast_line_active
     is_idle_hud: Callable[..., bool] = _fv.is_idle_hud
-    is_line_snap_after_reel: Callable[..., bool] = _fv.is_line_snap_after_reel
     make_idle_hud_ready_fn: Callable[..., Any] = _fv.make_idle_hud_ready_fn
     make_pre_eat_ready_fn: Callable[..., Any] = _fv.make_pre_eat_ready_fn
     perform_safe_eat: Callable[..., tuple[bool, int, np.ndarray | None]] = _food_v.perform_safe_eat
@@ -238,7 +236,6 @@ def make_reel_network_checker(
 class CastConfirmResult:
     status: str  # "confirmed" | "stamina" | "unconfirmed" | "stopped"
     frame: np.ndarray | None = None
-    rejected: bool = False
 
 
 def confirm_cast_entered(
@@ -272,8 +269,7 @@ def confirm_cast_entered(
     if exhausted_toast:
         return CastConfirmResult("stamina", check_frame)
     if not cast_confirmed:
-        rejected = runtime.find_text(REJECT_CAST_KEYWORDS, roi=CENTER_TOAST_ROI, frame=check_frame, ignore_case=True) is not None
-        return CastConfirmResult("unconfirmed", check_frame, rejected=rejected)
+        return CastConfirmResult("unconfirmed", check_frame)
     return CastConfirmResult("confirmed", check_frame)
 
 
@@ -407,11 +403,8 @@ def wait_for_bite(
 
 @dataclass(frozen=True)
 class CastReelPolicy:
-    reject_cast_log: str
     unconfirmed_cast_log_fmt: str
     escaped_retract_log_fmt: str
-    line_snap_log_fmt: str
-    line_snap_outcome: str
     incomplete_reel_log_fmt: str
     red_line_bounds: tuple[float, float, float, float]
 
@@ -430,9 +423,8 @@ class CastReelResult:
 def settle_catch_outcome(
     runtime: Runtime, vision: FishingVision, detector: DialogueDetector, *,
     reel_outcome: str, cast_idx: int, red_pauses: int, record_harvest: bool, harvest_counts: Counter[str],
-    dialogue_frame: np.ndarray | None = None, toast_frames: Sequence[np.ndarray] = (), toast_detected: bool = False,
-    line_snap_log_fmt: str = "第 {cast_idx} 竿检测到断线/脱钩提示，不计入钓获条数。",
-    line_snap_outcome: str = "miss", new_catch_log_suffix: str = "",
+    dialogue_frame: np.ndarray | None = None, toast_frames: Sequence[np.ndarray] = (),
+    new_catch_log_suffix: str = "",
     incomplete_reel_log_fmt: str | None = None, hooks: FishingRuntimeHooks | None = None,
 ) -> CastReelResult:
     """Settle a completed reel (`new_catch` / `caught` / incomplete) with dialogue dismissal and OCR."""
@@ -459,9 +451,6 @@ def settle_catch_outcome(
         )
 
     if reel_outcome == "caught":
-        if h.is_line_snap_after_reel(runtime, toast_detected=toast_detected):
-            runtime.log(line_snap_log_fmt.format(cast_idx=cast_idx), detail=True)
-            return CastReelResult(line_snap_outcome, stopped=bool(runtime.stopped))
         catch_rarity, catch_badge_bgr = h.inspect_catch_toast_rarity(toast_frames)
         caught_name, caught_radiant = None, False
         if record_harvest:
@@ -502,7 +491,7 @@ def finish_cast_and_reel(
     if confirm.status in ("stopped", "stamina"):
         return CastReelResult(confirm.status, frame=confirm.frame)
     if confirm.status == "unconfirmed":
-        runtime.log(policy.reject_cast_log if confirm.rejected else policy.unconfirmed_cast_log_fmt.format(cast_idx=cast_idx), detail=True)
+        runtime.log(policy.unconfirmed_cast_log_fmt.format(cast_idx=cast_idx), detail=True)
         runtime.sleep(0.45)
         return CastReelResult("miss")
 
@@ -539,7 +528,6 @@ def finish_cast_and_reel(
     red_pauses = 0
     dialogue_catch_frame = bite_res.frame if early_dialogue else None
     toast_catch_frames: Sequence[np.ndarray] = ()
-    reel_toast_detected = False
     network_error = ""
 
     if bite_hit is not None:
@@ -565,7 +553,6 @@ def finish_cast_and_reel(
         if reel_result.dialogue_frame is not None:
             dialogue_catch_frame = reel_result.dialogue_frame
         toast_catch_frames = reel_result.catch_toast_frames
-        reel_toast_detected = bool(getattr(reel_result, "toast_detected", False))
 
     if runtime.stopped or reel_outcome == "stopped":
         return CastReelResult("stopped")
@@ -575,8 +562,7 @@ def finish_cast_and_reel(
     return settle_catch_outcome(
         runtime, vision, detector, reel_outcome=reel_outcome, cast_idx=cast_idx, red_pauses=red_pauses,
         record_harvest=record_harvest, harvest_counts=harvest_counts, dialogue_frame=dialogue_catch_frame,
-        toast_frames=toast_catch_frames, toast_detected=reel_toast_detected,
-        line_snap_log_fmt=policy.line_snap_log_fmt, line_snap_outcome=policy.line_snap_outcome,
+        toast_frames=toast_catch_frames,
         incomplete_reel_log_fmt=policy.incomplete_reel_log_fmt, hooks=h,
     )
 

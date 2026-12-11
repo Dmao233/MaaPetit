@@ -70,7 +70,7 @@ from maapetit.agent.fishing_shared import (
 )
 from maapetit.agent.fishing_stats import FishingSessionTracker, try_bind_tracker_account
 from maapetit.agent.fishing_vision import (
-    BAG_FULL_KEYWORDS,
+    MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
     BiteHit,
     CATCH_TOAST_ROI,
     CENTER_TOAST_ROI,
@@ -78,7 +78,6 @@ from maapetit.agent.fishing_vision import (
     FishingVision,
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
-    REJECT_CAST_KEYWORDS,
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
     ensure_fishing_rod_equipped,
@@ -87,7 +86,6 @@ from maapetit.agent.fishing_vision import (
     inspect_catch_toast_rarity,
     is_cast_line_active,
     is_idle_hud,
-    is_line_snap_after_reel,
     make_idle_hud_ready_fn,
     make_pre_eat_ready_fn,
     finish_catch_dialogue,
@@ -138,11 +136,8 @@ _BANK_PLANS: tuple[dict, ...] = (
 
 
 _BAZAAR_CAST_REEL_POLICY = CastReelPolicy(
-    reject_cast_log="本次抛竿提示距离水面过远，重新扫描运河鱼影。",
     unconfirmed_cast_log_fmt="第 {cast_idx} 次抛竿未确认入水，继续巡逻。",
     escaped_retract_log_fmt="第 {cast_idx} 竿浮漂附近鱼影已游走，提前收竿重寻。",
-    line_snap_log_fmt="第 {cast_idx} 竿检测到断线/脱钩提示，记为脱钩。",
-    line_snap_outcome="escaped",
     incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}），继续扫描。",
     red_line_bounds=BAZAAR_RED_LINE_ROI,
 )
@@ -817,8 +812,8 @@ class BazaarBridgeFishingAction(BaseFishingAction):
                 if spot_net.recovered:
                     return ("network_recovered", catches_added, casts_added, eats_added)
             sampler.maybe_capture_lighting_shift(frame)
-            if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
-                runtime.log("检测到背包已满或钓具状态提示，街市绕桥钓鱼安全停止。")
+            if runtime.find_text(MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS, roi=CENTER_TOAST_ROI, frame=frame, ignore_case=True) is not None:
+                runtime.log("检测到「联机生机值已耗尽」，街市绕桥钓鱼安全停止。")
                 return ("stop", catches_added, casts_added, eats_added)
 
             d_hit = detector.detect(frame)

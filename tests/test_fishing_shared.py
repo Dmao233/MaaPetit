@@ -12,7 +12,7 @@ from maapetit.agent import fishing_shared as fs
 from maapetit.agent.action import bazaar_bridge_fishing as bf_mod
 from maapetit.agent.action import coastal_fishing as cf_mod
 from maapetit.agent.action import fishing as f_mod
-from maapetit.agent.fishing_vision import NO_STAMINA_KEYWORDS, REJECT_CAST_KEYWORDS
+from maapetit.agent.fishing_vision import NO_STAMINA_KEYWORDS
 
 
 class _FakeRuntime:
@@ -237,13 +237,11 @@ class FishingSharedTests(unittest.TestCase):
             self.assertEqual(stam.status, "stamina")
             self.assertEqual(stam.frame, "tab_off")
 
-        reject_kw = REJECT_CAST_KEYWORDS[0]
         with patch.object(fs.task_time, "monotonic", side_effect=_FakeClock(1.2).monotonic):
             unconf = fs.confirm_cast_entered(
-                _FakeRuntime(["tab_on", "tab_on", "tab_on"], texts={"tab_on": reject_kw}), vision,
+                _FakeRuntime(["tab_on", "tab_on", "tab_on"]), vision,
             )
             self.assertEqual(unconf.status, "unconfirmed")
-            self.assertTrue(unconf.rejected)
 
     def test_confirm_cast_entered_short_circuits_when_tool_tab_not_ready(self) -> None:
         rt = _FakeRuntime(["f_init", "f_next"])
@@ -348,23 +346,18 @@ class FishingSharedTests(unittest.TestCase):
         self.assertEqual(net_res.status, "network_failed")
         self.assertEqual(net_res.network_error, "断线超时")
 
-    def test_settle_catch_outcome_and_finish_cast_and_reel_snap_policy(self) -> None:
+    def test_settle_catch_outcome_records_new_and_incomplete_outcomes(self) -> None:
         counts: Counter[str] = Counter()
         rt = _FakeRuntime()
         vision = SimpleNamespace()
         detector = SimpleNamespace(detect=lambda _f: None)
-        hooks_snap = fs.FishingRuntimeHooks(is_line_snap_after_reel=lambda *_a, **_kw: True)
-        res_miss = fs.settle_catch_outcome(
-            rt, vision, detector, reel_outcome="caught", cast_idx=2, red_pauses=1,
-            record_harvest=True, harvest_counts=counts, line_snap_outcome="miss", hooks=hooks_snap,
+        res_inc = fs.settle_catch_outcome(
+            rt, vision, detector, reel_outcome="timeout", cast_idx=2, red_pauses=1,
+            record_harvest=True, harvest_counts=counts,
+            incomplete_reel_log_fmt="第 {cast_idx} 竿收线未完成（{reel_outcome}）。",
         )
-        self.assertEqual(res_miss.outcome, "miss")
-
-        res_esc = fs.settle_catch_outcome(
-            rt, vision, detector, reel_outcome="caught", cast_idx=2, red_pauses=1,
-            record_harvest=True, harvest_counts=counts, line_snap_outcome="escaped", hooks=hooks_snap,
-        )
-        self.assertEqual(res_esc.outcome, "escaped")
+        self.assertEqual(res_inc.outcome, "miss")
+        self.assertTrue(any("收线未完成" in m for m in rt.logs))
 
         hooks_new = fs.FishingRuntimeHooks(
             inspect_catch_toast_rarity=lambda _tf: ("rare", (10, 20, 30)),
@@ -394,7 +387,6 @@ class FishingSharedTests(unittest.TestCase):
             return SimpleNamespace(name="星光鱼", is_radiant=False)
 
         hooks_norm = fs.FishingRuntimeHooks(
-            is_line_snap_after_reel=lambda *_a, **_kw: False,
             inspect_catch_toast_rarity=lambda _tf: ("common", (1, 2, 3)),
             recognize_catch_info=_recognize_and_stop,
         )
@@ -570,7 +562,6 @@ class FishingSharedTests(unittest.TestCase):
                     patch.object(f_mod, "_shared_confirm_cast_entered", return_value=fs.CastConfirmResult("confirmed", "f_cast")),
                     patch.object(f_mod, "_shared_wait_for_bite", return_value=bite_res),
                     patch.object(f_mod, "run_reel_loop", return_value=reel_res),
-                    patch.object(f_mod, "is_line_snap_after_reel", return_value=False),
                     patch.object(f_mod, "inspect_catch_toast_rarity", return_value=("rare", (10, 20, 30))),
                     patch.object(f_mod, "recognize_catch_info", side_effect=_recognize_and_stop),
                     patch.object(f_mod, "finish_catch_dialogue", side_effect=_finish_dialogue_and_stop),

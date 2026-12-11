@@ -63,7 +63,7 @@ from maapetit.agent.fishing_stop import (
     parse_fishing_stop_policy,
 )
 from maapetit.agent.fishing_vision import (
-    BAG_FULL_KEYWORDS,
+    MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS,
     BiteHit,
     CATCH_TOAST_ROI,
     CENTER_TOAST_ROI,
@@ -71,7 +71,6 @@ from maapetit.agent.fishing_vision import (
     FishingVision,
     MAX_EAT_ATTEMPTS,
     NO_STAMINA_KEYWORDS,
-    REJECT_CAST_KEYWORDS,
     dismiss_fishing_blocking_popup,
     has_fishing_blocking_popup_cue,
     ensure_fishing_rod_equipped,
@@ -80,7 +79,6 @@ from maapetit.agent.fishing_vision import (
     inspect_catch_toast_rarity,
     is_cast_line_active,
     is_idle_hud,
-    is_line_snap_after_reel,
     make_idle_hud_ready_fn,
     make_pre_eat_ready_fn,
     finish_catch_dialogue,
@@ -251,9 +249,9 @@ class FishingAction(BaseFishingAction):
                             return False
                     continue
 
-                if runtime.find_text(BAG_FULL_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame, ignore_case=True) is not None:
-                    stop_reason = "背包已满或钓具异常"
-                    runtime.log("检测到背包已满或钓具状态提示，自动钓鱼安全停止。")
+                if runtime.find_text(MULTIPLAYER_VITALITY_EXHAUSTED_KEYWORDS, roi=CENTER_TOAST_ROI, frame=pre_frame, ignore_case=True) is not None:
+                    stop_reason = "联机生机值已耗尽"
+                    runtime.log("检测到「联机生机值已耗尽」，自动钓鱼安全停止。")
                     break
 
                 # Dismiss any lingering catch/dialogue bubble or overeat confirmation choice before casting.
@@ -522,9 +520,6 @@ class FishingAction(BaseFishingAction):
                         continue
 
                     if confirm.status == "unconfirmed":
-                        if confirm.rejected:
-                            runtime.log("当前位置离水面太远或无法抛竿，请靠近水边面向水面后再试。")
-                            break
                         _flush_cast_samples("cast_unconfirmed")
                         casts += 1
                         cast_cancels += 1
@@ -618,7 +613,6 @@ class FishingAction(BaseFishingAction):
                 red_pauses = 0
                 dialogue_catch_frame = frame if early_dialogue else None
                 toast_catch_frames: tuple = ()
-                reel_toast_detected = False
                 if bite_hit is not None:
                     runtime.log(
                         f"第 {idx} 竿检测到咬钩图标（scale={bite_hit.scale:.2f}, cc={bite_hit.cc_score:.2f}, sq={bite_hit.sq_score:.2f}），按住左键收线。",
@@ -662,7 +656,6 @@ class FishingAction(BaseFishingAction):
                     if reel_result.dialogue_frame is not None:
                         dialogue_catch_frame = reel_result.dialogue_frame
                     toast_catch_frames = reel_result.catch_toast_frames
-                    reel_toast_detected = bool(getattr(reel_result, "toast_detected", False))
 
                 if runtime.stopped or reel_outcome == "stopped":
                     stop_reason = "手动停止"
@@ -690,7 +683,6 @@ class FishingAction(BaseFishingAction):
                         harvest_counts=harvest_counts,
                         dialogue_frame=dialogue_catch_frame,
                         toast_frames=toast_catch_frames,
-                        toast_detected=reel_toast_detected,
                         new_catch_log_suffix="，自动关闭气泡",
                         hooks=spot_hooks,
                     )
