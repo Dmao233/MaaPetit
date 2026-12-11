@@ -753,7 +753,12 @@ class FishingSharedTests(unittest.TestCase):
         self.assertEqual(len(submitted_samples), 1)
         self.assertEqual(
             submitted_samples[0]["extra_meta"],
-            {"target_quality": "all", "ocean_side": "right", "ocean_mode": "ai_seg"},
+            {
+                "target_quality": "all",
+                "cast_strategy": "center_recheck",
+                "ocean_side": "right",
+                "ocean_mode": "ai_seg",
+            },
         )
         self.assertEqual(submitted_samples[0]["bite_outcome"], "caught")
         self.assertEqual(submitted_samples[0]["catch_name"], expected_fish)
