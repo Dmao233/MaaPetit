@@ -3826,14 +3826,14 @@ class CoastalFishingAction(BaseFishingAction):
                                         casts += 1
                                     if outcome == "stopped" or (runtime.stopped and outcome != "caught"):
                                         return False
-                                    if outcome == "caught" and (getattr(self, "_last_catch_stopped", False) or runtime.stopped):
-                                        break
                                     aim_extra_meta = {
                                         "target_quality": target_quality,
                                         "cast_strategy": cast_strategy.key,
                                         "ocean_side": ocean_side,
                                         "ocean_mode": adaptive_tracker.last_ocean_mode,
                                     }
+                                    if outcome == "caught" and (getattr(self, "_last_catch_stopped", False) or runtime.stopped):
+                                        break
                                     adapt_note = adaptive_tracker.record_aim_outcome(
                                         aim_res,
                                         candidate=best_fish,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import ExitStack
 import json
 import sys
 from types import ModuleType, SimpleNamespace
@@ -564,7 +565,7 @@ class FishingSharedTests(unittest.TestCase):
                     patch.object(f_mod, "CoastalSampleCollector", return_value=SimpleNamespace(submit=lambda *_a, **_kw: None)),
                     patch.object(f_mod.NetworkReconnectGuard, "from_context", return_value=net_guard),
                     patch.object(f_mod, "FishingSessionTracker", return_value=tracker),
-                    patch.object(f_mod, "has_fishing_social_popup", return_value=False),
+                    patch.object(f_mod, "has_fishing_blocking_popup_cue", return_value=False),
                     patch.object(f_mod, "_set_left_hold"),
                     patch.object(f_mod, "_shared_confirm_cast_entered", return_value=fs.CastConfirmResult("confirmed", "f_cast")),
                     patch.object(f_mod, "_shared_wait_for_bite", return_value=bite_res),
@@ -586,6 +587,188 @@ class FishingSharedTests(unittest.TestCase):
                 self.assertEqual(len(tracker.recorded), 1)
                 self.assertEqual(tracker.recorded[0][0], expected_fish)
                 self.assertEqual(tracker.recorded[0][1]["is_new"], expected_is_new)
+
+    def test_coastal_first_cast_stop_during_settlement_binds_aim_extra_meta(self) -> None:
+        class _CoastalFakeAdapter(_FakeAdapter):
+            capture_requires_foreground = False
+            bindings = {"forward": "w"}
+
+            def check(self) -> None:
+                pass
+
+            def wait(self, _sec: float, *, restore: bool = False) -> None:
+                pass
+
+            def _down(self, _binding) -> None:
+                pass
+
+            def _up(self, _binding) -> None:
+                pass
+
+        class _CoastalFakeRuntime(_FakeRuntime):
+            display_profile = cf_mod.DisplayProfile.WINDOWED
+            capture_vertical_scale = 1.0
+
+            def __init__(self, frame):
+                super().__init__([frame])
+                self._adapter = _CoastalFakeAdapter()
+
+            def _foreground_input(self):
+                return self._adapter
+
+            def diagnostic(self, *_a, **_kw) -> None:
+                pass
+
+            def press_key(self, *_a, **_kw) -> None:
+                pass
+
+            def find_text(self, *_a, **_kw):
+                return None
+
+        class _CoastalFakeStatsTracker:
+            def __init__(self, *_a, **_kw):
+                self.fish_rarity: dict[str, str] = {}
+                self.new_catches = 0
+                self.rarities: list[tuple[str | None, str | None]] = []
+                self.last_catches: list[tuple[str | None, dict]] = []
+                self.synced: list[dict] = []
+                self.flushed = 0
+                self.finished: dict | None = None
+
+            def note_catch_rarity(self, name, rarity) -> None:
+                self.rarities.append((name, rarity))
+                if name and rarity:
+                    self.fish_rarity[name] = rarity
+
+            def note_catch_radiant(self, _name) -> None:
+                pass
+
+            def note_last_catch(self, name, **kw) -> None:
+                self.last_catches.append((name, kw))
+
+            def sync(self, **kw) -> None:
+                self.synced.append({**kw, "fish": Counter(kw["fish"])})
+
+            def flush(self, *, force: bool = False) -> None:
+                if force:
+                    self.flushed += 1
+
+            def finish(self, **kw) -> None:
+                self.finished = {**kw, "fish": Counter(kw["fish"])}
+
+        import numpy as np
+
+        dummy_frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        dummy_mask = np.zeros((720, 1280), dtype=np.uint8)
+        rt = _CoastalFakeRuntime(dummy_frame)
+        tracker = _CoastalFakeStatsTracker()
+        action = cf_mod.CoastalFishingAction()
+        expected_fish = "星斑鱼"
+        fish = SimpleNamespace(
+            cx=500.0,
+            cy=300.0,
+            dist_to_player=320.0,
+            area_px=900,
+            is_gold=False,
+            box=(480, 280, 520, 320),
+            source="ai_fish",
+            peak_contrast=85.0,
+        )
+        adaptive_tracker = SimpleNamespace(
+            last_ocean_mode="ai_seg",
+            fallback_streak=0,
+            ema_v=0.0,
+            record_patrol_tick=lambda *_a, **_kw: None,
+            record_verify_result=lambda **_kw: None,
+            record_aim_outcome=lambda *_a, **_kw: None,
+        )
+        sampler = SimpleNamespace(
+            submit=lambda *_a, **_kw: None,
+            maybe_capture_lighting_shift=lambda _f: None,
+            finish=lambda: None,
+        )
+        aim_res = SimpleNamespace(status="hit_cast", drop_xy=(500.0, 300.0), cancel_reason=None, frame=None)
+        net_ok = SimpleNamespace(fatal=False, recovered=False, status="ok", message="")
+        net_guard = SimpleNamespace(check_and_recover=lambda *_a, **_kw: net_ok)
+        submitted_samples: list[dict] = []
+
+        def _fake_submit_aim_samples(*_a, **kw):
+            submitted_samples.append(kw)
+
+        def _fake_finish_cast_and_reel(*_a, harvest_counts=None, **_kw):
+            if harvest_counts is not None:
+                harvest_counts[expected_fish] += 1
+            action._last_catch_info = (expected_fish, "rare", (10, 20, 30))
+            action._last_catch_radiant = False
+            action._last_catch_new = True
+            action._last_catch_stopped = True
+            rt.stopped = True
+            return ("caught", None)
+
+        argv = SimpleNamespace(
+            node_name="CoastalFishing",
+            custom_action_param=json.dumps(
+                {
+                    "max_casts": 5,
+                    "auto_eat": False,
+                    "auto_claim_footprints": False,
+                    "record_harvest": True,
+                    "target_quality": "all",
+                }
+            ),
+        )
+        with ExitStack() as stack:
+            for cm in (
+                patch.object(cf_mod, "Runtime", return_value=rt),
+                patch.object(cf_mod, "FishingVision", return_value=SimpleNamespace(bite_ready=True, tool_tab_ready=False, rod_action_ready=False)),
+                patch.object(cf_mod, "CoastalVision", return_value=SimpleNamespace(reticle_ready=True)),
+                patch.object(cf_mod, "CoastalAdaptiveTracker", return_value=adaptive_tracker),
+                patch.object(cf_mod, "DialogueDetector", return_value=SimpleNamespace(detect=lambda _f: None)),
+                patch.object(cf_mod, "FoodVision", return_value=SimpleNamespace(ready=False)),
+                patch.object(cf_mod, "CoastalSampleCollector", return_value=sampler),
+                patch.object(cf_mod.NetworkReconnectGuard, "from_context", return_value=net_guard),
+                patch.object(cf_mod, "FishingSessionTracker", return_value=tracker),
+                patch.object(cf_mod, "ensure_fishing_rod_equipped", return_value=True),
+                patch.object(cf_mod, "has_fishing_blocking_popup_cue", return_value=False),
+                patch.object(cf_mod, "detect_incoming_call_popup", return_value=None),
+                patch.object(cf_mod, "segment_open_ocean", return_value=dummy_mask),
+                patch.object(cf_mod, "detect_ocean_side", return_value="right"),
+                patch.object(cf_mod, "segment_coastal_scene", return_value=(dummy_mask, None)),
+                patch.object(cf_mod, "extend_ocean_with_surf", return_value=dummy_mask),
+                patch.object(cf_mod, "detect_fish_shadows", return_value=[fish]),
+                patch.object(cf_mod, "select_fish_shadows", return_value=[fish]),
+                patch.object(cf_mod, "aim_and_cast_reticle", return_value=aim_res),
+                patch.object(cf_mod, "submit_aim_samples", side_effect=_fake_submit_aim_samples),
+                patch.object(action, "_pitch_to_top_down"),
+                patch.object(action, "_verify_fish_multi_angle", return_value=(fish, 0)),
+                patch.object(action, "_finish_cast_and_reel", side_effect=_fake_finish_cast_and_reel),
+                patch.object(action, "_ensure_stamina", return_value=(True, 0, dummy_frame)),
+                patch.object(cf_mod, "relative_camera"),
+                patch("maapetit.agent.telemetry.record_task_metrics"),
+            ):
+                stack.enter_context(cm)
+            result = action.run(object(), argv)
+
+        self.assertFalse(result)
+        self.assertEqual(len(submitted_samples), 1)
+        self.assertEqual(
+            submitted_samples[0]["extra_meta"],
+            {"target_quality": "all", "ocean_side": "right", "ocean_mode": "ai_seg"},
+        )
+        self.assertEqual(submitted_samples[0]["bite_outcome"], "caught")
+        self.assertEqual(submitted_samples[0]["catch_name"], expected_fish)
+        self.assertEqual(len(tracker.synced), 1)
+        self.assertEqual(tracker.synced[0]["casts"], 1)
+        self.assertEqual(tracker.synced[0]["catches"], 1)
+        self.assertEqual(dict(tracker.synced[0]["fish"]), {expected_fish: 1})
+        self.assertEqual(tracker.flushed, 1)
+        self.assertEqual(tracker.new_catches, 1)
+        self.assertEqual(len(tracker.last_catches), 1)
+        self.assertEqual(tracker.last_catches[0][0], expected_fish)
+        self.assertIsNotNone(tracker.finished)
+        self.assertEqual(tracker.finished["status"], "stopped")
+        self.assertEqual(tracker.finished["catches"], 1)
+        self.assertEqual(dict(tracker.finished["fish"]), {expected_fish: 1})
 
 
 if __name__ == "__main__":
