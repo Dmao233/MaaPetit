@@ -1537,6 +1537,44 @@ class FishingStatsPollutedNewCatchesCleanupTests(unittest.TestCase):
             doc = json.loads(ledger_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["totals"]["total_new_catches"], 0)
 
+    def test_distinct_high_count_and_post_window_sessions_are_not_cleared(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # (a) catches >= 10 with unidentified == 0 (all distinct fish): Rule 1 proves valid,
+            # Rule 2 must NOT override it even inside the beta.1 time window.
+            distinct_10 = {f"测试鱼种{i}": 1 for i in range(1, 11)}
+            s_all_distinct = self._make_session(
+                "spot-all-distinct-10",
+                mode="spot",
+                started_at="2026-12-11T08:00:00+08:00",
+                catches=10,
+                new_catches=10,
+                fish=distinct_10,
+            )
+            # (b) post-window high-count session with unidentified > 0 must NOT be cleared.
+            s_post_window = self._make_session(
+                "coastal-post-window-15",
+                started_at="2026-12-13T00:00:01+08:00",  # 2026-12-12T16:00:01Z, past upper bound
+                catches=15,
+                new_catches=15,
+                fish={},
+            )
+            ledger_path = self._write_raw_ledger(
+                root,
+                account_key="CN:100000001",
+                days_sessions={
+                    "2026-12-11": [s_all_distinct],
+                    "2026-12-13": [s_post_window],
+                },
+            )
+            before = ledger_path.read_text(encoding="utf-8")
+
+            self.assertFalse(fs_mod.is_polluted_new_catches_session(s_all_distinct))
+            self.assertFalse(fs_mod.is_polluted_new_catches_session(s_post_window))
+            self.assertEqual(fs_mod.cleanup_polluted_new_catches_ledger("CN:100000001", root=root), 0)
+            self.assertEqual(ledger_path.read_text(encoding="utf-8"), before)
+            self.assertEqual(list(ledger_path.parent.glob("100000001.new-catches-backup-*.json")), [])
+
     def test_idempotency_and_post_migration_sessions_untouched(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

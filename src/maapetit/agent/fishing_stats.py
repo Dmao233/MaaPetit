@@ -22,6 +22,7 @@ from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
@@ -53,7 +54,11 @@ VALID_MODES = ("spot", "coastal", "bazaar_bridge", "assist")
 # One-time cleanup for v0.2.6-beta.1 issue #268 (`FishingSessionTracker.sync()`
 # shadowing `new_catches` with total `catches`).
 POLLUTED_NEW_CATCHES_MIGRATION_ID = "cleanup_v026_beta1_new_catches"
+# v0.2.6-beta.1 was tagged at 2026-12-10T15:46:00Z and fixed in v0.2.6-beta.2 at
+# 2026-12-11T15:35:50Z (commit 58e7745). Keep a ~24h buffer after beta.2 for
+# delayed upgraders while bounding rule 2 so post-window sessions are never hit.
 POLLUTED_NEW_CATCHES_WINDOW_START_EPOCH = datetime(2026, 12, 10, 15, 0, 0, tzinfo=timezone.utc).timestamp()
+POLLUTED_NEW_CATCHES_WINDOW_END_EPOCH = datetime(2026, 12, 12, 16, 0, 0, tzinfo=timezone.utc).timestamp()
 POLLUTED_NEW_CATCHES_HIGH_COUNT_THRESHOLD = 10
 # Bottom-right HUD UID strip (verified on 16:9 / 16:10 / ultrawide captures: "UID: 123456789").
 UID_OCR_REF_SIZE = (1280, 720)
@@ -753,12 +758,15 @@ def is_polluted_new_catches_session(entry: Mapping[str, Any]) -> bool:
     Strict anti-false-positive predicate:
     1. Must have `catches > 0` and `new_catches == catches` (exact #268 signature).
     2. And either:
-       - Mathematical impossibility: `fish` is non-empty and
+       - Rule 1 (mathematical impossibility): `fish` is non-empty and
          `new_catches > len(fish) + max(0, catches - sum(fish.values()))`
          (even accounting for OCR-missed catches, duplicate named species make it
          impossible for every catch to be a brand-new encyclopedia entry); OR
-       - High-count pollution in the v0.2.6-beta.1+ window: `catches >= 10` and
-         the session timestamp is at or after `2026-12-10T15:00:00Z`.
+       - Rule 2 (high-count pollution in the v0.2.6-beta.1 bug window):
+         `unidentified > 0` (when `fish` already accounts for all catches with
+         distinct species, Rule 1 proved the session valid and Rule 2 must never
+         override it), `catches >= 10`, and the session timestamp falls within
+         `[2026-12-10T15:00:00Z, 2026-12-12T16:00:00Z]`.
     """
     if not isinstance(entry, Mapping):
         return False
@@ -771,15 +779,18 @@ def is_polluted_new_catches_session(entry: Mapping[str, Any]) -> bool:
         return False
 
     fish_map = _sanitize_fish_map(entry.get("fish"))
+    unidentified = max(0, catches - sum(fish_map.values()))
     if fish_map:
-        unidentified = max(0, catches - sum(fish_map.values()))
         max_possible_new = len(fish_map) + unidentified
         if new_catches > max_possible_new:
             return True
 
-    if catches >= POLLUTED_NEW_CATCHES_HIGH_COUNT_THRESHOLD:
+    if unidentified > 0 and catches >= POLLUTED_NEW_CATCHES_HIGH_COUNT_THRESHOLD:
         epoch = _session_timestamp_epoch(entry)
-        if epoch is not None and epoch >= POLLUTED_NEW_CATCHES_WINDOW_START_EPOCH:
+        if (
+            epoch is not None
+            and POLLUTED_NEW_CATCHES_WINDOW_START_EPOCH <= epoch <= POLLUTED_NEW_CATCHES_WINDOW_END_EPOCH
+        ):
             return True
 
     return False
@@ -800,16 +811,32 @@ def _next_backup_archive_path(path: Path, suffix: str, now_dt: datetime) -> Path
 def _backup_ledger_file(path: Path, suffix: str, now_dt: datetime) -> Path:
     archive_path = _next_backup_archive_path(path, suffix, now_dt)
     raw_bytes = path.read_bytes()
-    tmp_path = archive_path.with_suffix(f".tmp-{uuid4().hex[:8]}")
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, filename = tempfile.mkstemp(
+        prefix=archive_path.name + ".",
+        suffix=".tmp",
+        dir=archive_path.parent,
+    )
+    temporary = Path(filename)
     try:
-        tmp_path.write_bytes(raw_bytes)
-        os.replace(tmp_path, archive_path)
-    finally:
-        if tmp_path.exists():
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(raw_bytes)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(5):
             try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+                temporary.replace(archive_path)
+                break
+            except PermissionError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in {5, 32, 33}
+                    or attempt == 4
+                ):
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+    finally:
+        temporary.unlink(missing_ok=True)
     return archive_path
 
 
