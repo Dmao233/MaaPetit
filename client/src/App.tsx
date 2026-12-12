@@ -620,9 +620,16 @@ function App() {
           const { getCurrentWindow, availableMonitors, primaryMonitor } = await import(
             '@tauri-apps/api/window'
           );
-          const [monitors, primary] = await Promise.all([
+          const currentWindow = getCurrentWindow();
+          const [monitors, primary, frameInset] = await Promise.all([
             availableMonitors(),
             primaryMonitor().catch(() => null),
+            Promise.all([currentWindow.outerSize(), currentWindow.innerSize()])
+              .then(([outer, inner]) => ({
+                width: Math.max(0, outer.width - inner.width),
+                height: Math.max(0, outer.height - inner.height),
+              }))
+              .catch(() => ({ width: 0, height: 0 })),
           ]);
           const bounds = resolveRestoredWindowBounds({
             savedSize: config.settings.windowSize,
@@ -630,6 +637,7 @@ function App() {
             defaultSize: defaultWindowSize,
             monitors,
             primaryMonitor: primary,
+            frameInset,
           });
 
           if (

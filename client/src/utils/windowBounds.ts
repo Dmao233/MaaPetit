@@ -44,6 +44,12 @@ export interface ResolveWindowBoundsInput {
   monitors: readonly MonitorLike[];
   /** Optional primary monitor from Tauri primaryMonitor(). */
   primaryMonitor?: MonitorLike | null;
+  /**
+   * Optional outer window frame decoration inset in physical pixels:
+   * { width: max(0, outerSize.width - innerSize.width), height: max(0, outerSize.height - innerSize.height) }.
+   * Defaults to { width: 0, height: 0 }.
+   */
+  frameInset?: WindowSizeLike | null;
   /** Minimum window size in logical pixels (defaults to MIN_WINDOW_WIDTH x MIN_WINDOW_HEIGHT). */
   minSize?: WindowSizeLike;
   /** Maximum window size in logical pixels (defaults to MAX_WINDOW_WIDTH x MAX_WINDOW_HEIGHT). */
@@ -92,6 +98,18 @@ function normalizeScaleFactor(scaleFactor?: number): number {
   return typeof scaleFactor === 'number' && Number.isFinite(scaleFactor) && scaleFactor > 0
     ? scaleFactor
     : 1;
+}
+
+function normalizeFrameInset(frameInset?: WindowSizeLike | null): WindowSizeLike {
+  const width =
+    frameInset && Number.isFinite(frameInset.width) && frameInset.width > 0
+      ? Math.round(frameInset.width)
+      : 0;
+  const height =
+    frameInset && Number.isFinite(frameInset.height) && frameInset.height > 0
+      ? Math.round(frameInset.height)
+      : 0;
+  return { width, height };
 }
 
 function normalizeMonitor(monitor?: MonitorLike | null): NormalizedMonitor | null {
@@ -174,9 +192,12 @@ function clampLogicalSizeToWorkArea(
   workArea: PhysicalRect,
   scaleFactor: number,
   minSize: WindowSizeLike,
+  frameInset: WindowSizeLike,
 ): WindowSizeLike {
-  const maxLogicalWidth = Math.max(1, Math.floor(workArea.width / scaleFactor));
-  const maxLogicalHeight = Math.max(1, Math.floor(workArea.height / scaleFactor));
+  const availableInnerPhysWidth = Math.max(1, workArea.width - frameInset.width);
+  const availableInnerPhysHeight = Math.max(1, workArea.height - frameInset.height);
+  const maxLogicalWidth = Math.max(1, Math.floor(availableInnerPhysWidth / scaleFactor));
+  const maxLogicalHeight = Math.max(1, Math.floor(availableInnerPhysHeight / scaleFactor));
   const effectiveMinWidth = Math.min(minSize.width, maxLogicalWidth);
   const effectiveMinHeight = Math.min(minSize.height, maxLogicalHeight);
 
@@ -195,6 +216,7 @@ export function resolveRestoredWindowBounds(
 ): ResolvedWindowBounds {
   const minSize = input.minSize ?? { width: MIN_WINDOW_WIDTH, height: MIN_WINDOW_HEIGHT };
   const maxSize = input.maxSize ?? { width: MAX_WINDOW_WIDTH, height: MAX_WINDOW_HEIGHT };
+  const frameInset = normalizeFrameInset(input.frameInset);
 
   const hasValidSavedSize = isValidSizeInRange(input.savedSize, minSize, maxSize);
   const requestedSize: WindowSizeLike = hasValidSavedSize
@@ -235,8 +257,14 @@ export function resolveRestoredWindowBounds(
 
     for (const monitor of allMonitors) {
       const { workArea, scaleFactor } = monitor;
-      const estimatedPhysWidth = Math.max(1, Math.round(requestedSize.width * scaleFactor));
-      const estimatedPhysHeight = Math.max(1, Math.round(requestedSize.height * scaleFactor));
+      const estimatedPhysWidth = Math.max(
+        1,
+        Math.round(requestedSize.width * scaleFactor) + frameInset.width,
+      );
+      const estimatedPhysHeight = Math.max(
+        1,
+        Math.round(requestedSize.height * scaleFactor) + frameInset.height,
+      );
 
       const overlapWidth = Math.max(
         0,
@@ -289,15 +317,16 @@ export function resolveRestoredWindowBounds(
     targetMonitor.workArea,
     targetMonitor.scaleFactor,
     minSize,
+    frameInset,
   );
 
   const physWidth = Math.min(
     targetMonitor.workArea.width,
-    Math.round(clampedSize.width * targetMonitor.scaleFactor),
+    Math.round(clampedSize.width * targetMonitor.scaleFactor) + frameInset.width,
   );
   const physHeight = Math.min(
     targetMonitor.workArea.height,
-    Math.round(clampedSize.height * targetMonitor.scaleFactor),
+    Math.round(clampedSize.height * targetMonitor.scaleFactor) + frameInset.height,
   );
 
   const maxX = targetMonitor.workArea.x + Math.max(0, targetMonitor.workArea.width - physWidth);

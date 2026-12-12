@@ -428,4 +428,87 @@ describe('resolveRestoredWindowBounds', () => {
     expect(result.position).toEqual({ x: 100, y: 100 });
     expect(result.sizeAdjusted).toBe(true);
   });
+
+  it('shrinks innerSize and clamps outerPosition for decorated windows so outer frame stays clear of taskbar', () => {
+    // 1280x720 with 48px bottom taskbar -> workArea 1280x672; native titlebar/borders add 16x32px
+    const decoratedMonitor = makeMonitor({
+      width: 1280,
+      height: 720,
+      workAreaX: 0,
+      workAreaY: 0,
+      workAreaWidth: 1280,
+      workAreaHeight: 672,
+      scaleFactor: 1,
+    });
+
+    // Case 1: innerSize + frameInset exceeds workArea -> innerSize shrinks to leave room for outer frame
+    const shrunk = resolveRestoredWindowBounds({
+      savedSize: { width: 1280, height: 672 },
+      savedPosition: { x: 0, y: 0 },
+      defaultSize: defaultWindowSize,
+      monitors: [decoratedMonitor],
+      primaryMonitor: decoratedMonitor,
+      frameInset: { width: 16, height: 32 },
+    });
+    expect(shrunk.size).toEqual({ width: 1264, height: 640 });
+    expect(shrunk.position).toEqual({ x: 0, y: 0 });
+    expect(shrunk.sizeAdjusted).toBe(true);
+    expect(shrunk.position!.x + shrunk.size.width + 16).toBeLessThanOrEqual(1280);
+    expect(shrunk.position!.y + shrunk.size.height + 32).toBeLessThanOrEqual(672);
+
+    // Case 2: innerSize fits, but outer bottom (y + innerH + insetH) would extend into taskbar -> clamp y upward
+    const clampedPos = resolveRestoredWindowBounds({
+      savedSize: { width: 1000, height: 600 },
+      savedPosition: { x: 100, y: 60 },
+      defaultSize: defaultWindowSize,
+      monitors: [decoratedMonitor],
+      primaryMonitor: decoratedMonitor,
+      frameInset: { width: 16, height: 32 },
+    });
+    expect(clampedPos.size).toEqual({ width: 1000, height: 600 });
+    expect(clampedPos.sizeAdjusted).toBe(false);
+    expect(clampedPos.position).toEqual({ x: 100, y: 40 });
+    expect(clampedPos.positionAdjusted).toBe(true);
+    expect(clampedPos.position!.y + clampedPos.size.height + 32).toBeLessThanOrEqual(672);
+  });
+
+  it('accounts for physical frameInset on HiDPI decorated displays (e.g. macOS Retina) and ignores negative insets', () => {
+    // 2560x1600 @ 200% DPI with 64px top menu bar & 100px bottom dock -> workArea y=64, h=1436 physical
+    // Native macOS titlebar inset = 56 physical px (28pt @ 2x) -> max logical inner height = floor((1436 - 56) / 2) = 690
+    const retinaMonitor = makeMonitor({
+      width: 2560,
+      height: 1600,
+      workAreaX: 0,
+      workAreaY: 64,
+      workAreaWidth: 2560,
+      workAreaHeight: 1436,
+      scaleFactor: 2,
+    });
+
+    const retinaRes = resolveRestoredWindowBounds({
+      savedSize: { width: 1200, height: 750 },
+      savedPosition: undefined,
+      defaultSize: defaultWindowSize,
+      monitors: [retinaMonitor],
+      primaryMonitor: retinaMonitor,
+      frameInset: { width: 0, height: 56 },
+    });
+    expect(retinaRes.size).toEqual({ width: 1200, height: 690 });
+    // outerPhysW = 2400, outerPhysH = 690*2 + 56 = 1436 -> centered x = 80, y = 64
+    expect(retinaRes.position).toEqual({ x: 80, y: 64 });
+    expect(retinaRes.centered).toBe(true);
+    expect(retinaRes.sizeAdjusted).toBe(true);
+
+    // Negative/invalid frameInset values normalize safely to 0
+    const negInsetRes = resolveRestoredWindowBounds({
+      savedSize: { width: 1000, height: 600 },
+      savedPosition: { x: 100, y: 100 },
+      defaultSize: defaultWindowSize,
+      monitors: [retinaMonitor],
+      primaryMonitor: retinaMonitor,
+      frameInset: { width: -10, height: Number.NaN },
+    });
+    expect(negInsetRes.size).toEqual({ width: 1000, height: 600 });
+    expect(negInsetRes.position).toEqual({ x: 100, y: 100 });
+  });
 });
