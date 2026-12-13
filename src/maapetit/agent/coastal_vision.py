@@ -30,6 +30,7 @@ from maapetit.agent.img_types import Frame, MaskBool
 from maapetit.agent.coastal_ai import get_coastal_segmenter, get_fish_detector, get_reticle_classifier
 from maapetit.agent import debug_hud
 from maapetit.agent.daily.runtime import RESOURCE
+from maapetit.agent.time_budget import timed_fn
 
 if TYPE_CHECKING:
     from maapetit.agent.protocols import (
@@ -1360,6 +1361,7 @@ def _extract_ema_tracked_ocean(
     return ema_ocean
 
 
+@timed_fn("recognition")
 def segment_coastal_scene(
     bgr: Frame,
     *,
@@ -1384,6 +1386,7 @@ def segment_coastal_scene(
     return segment_open_ocean(bgr, tracker=tracker, use_ai=False), None
 
 
+@timed_fn("recognition")
 def segment_open_ocean(
     bgr: Frame,
     *,
@@ -1561,6 +1564,7 @@ def _row_shoreline_edge(
     return float(left_runs[-1][1]) if left_runs else None
 
 
+@timed_fn("recognition")
 def analyze_coastline(
     bgr: Frame,
     ocean_side: str,
@@ -1636,6 +1640,7 @@ def analyze_coastline(
     )
 
 
+@timed_fn("recognition")
 def plan_coastal_contour_2d(
     ocean_mask: Frame,
     ocean_side: str,
@@ -1975,6 +1980,7 @@ def _has_nearby_bullseye_beacon(
     return False
 
 
+@timed_fn("recognition")
 def detect_fish_shadows(
     bgr: Frame,
     *,
@@ -2754,6 +2760,7 @@ def detect_fish_shadows(
     return candidates
 
 
+@timed_fn("recognition")
 def coastal_scene_motion(
     prev: Frame | None,
     curr: Frame,
@@ -3153,6 +3160,7 @@ class CoastalVision:
             return CastReticle(state="miss", cx=rcx, cy=rcy, score=score, coverage=cls.confidence, transitions=30, inner_bright=0)
         return None
 
+    @timed_fn("recognition")
     def detect_cast_reticle(
         self,
         bgr: Frame,
