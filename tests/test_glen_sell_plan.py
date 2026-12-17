@@ -356,6 +356,117 @@ class GlenSellActionSafetyTests(unittest.TestCase):
             self.assertEqual(result.stop_reason, "no_today_records")
             self.assertEqual(rt.clicks, [])
 
+    def test_scroll_grid_page_prefers_scroll_in_place_and_falls_back_to_scroll_then_swipe(self) -> None:
+        frame_a = np.full((720, 1280, 3), 40, dtype=np.uint8)
+        frame_b = np.full((720, 1280, 3), 210, dtype=np.uint8)
+
+        class _FakeScrollRuntime:
+            stopped = False
+
+            def __init__(self, *, move_on: str | None) -> None:
+                self.move_on = move_on
+                self.current = frame_a
+                self.calls: list[str] = []
+
+            def scroll_in_place(self, x: int, y: int, *, dy: int, steps: int) -> bool:
+                del x, y, dy, steps
+                self.calls.append("scroll_in_place")
+                if self.move_on == "scroll_in_place":
+                    self.current = frame_b
+                    return True
+                return self.move_on != "scroll_in_place_false"
+
+            def sleep(self, seconds: float) -> None:
+                self.calls.append(f"sleep:{seconds}")
+
+            def scroll(self, x: int, y: int, *, dy: int, steps: int, post_delay: float = 0.25) -> bool:
+                del x, y, dy, steps, post_delay
+                self.calls.append("scroll")
+                if self.move_on == "scroll":
+                    self.current = frame_b
+                return True
+
+            def swipe(
+                self,
+                x1: int,
+                y1: int,
+                x2: int,
+                y2: int,
+                *,
+                duration_ms: int = 160,
+                end_hold_ms: int = 300,
+                post_delay: float = 0.35,
+            ) -> bool:
+                del x1, y1, x2, y2, duration_ms, end_hold_ms, post_delay
+                self.calls.append("swipe")
+                if self.move_on == "swipe":
+                    self.current = frame_b
+                return True
+
+            def capture(self):
+                return self.current
+
+        # 1. scroll_in_place moves the grid -> stops immediately without calling scroll/swipe
+        rt1 = _FakeScrollRuntime(move_on="scroll_in_place")
+        next_f, moved = gs_action._scroll_grid_page(rt1, frame_a)
+        self.assertTrue(moved)
+        self.assertIs(next_f, frame_b)
+        self.assertEqual(rt1.calls, ["scroll_in_place", "sleep:0.45"])
+
+        # 2. scroll_in_place does not move -> falls back to scroll
+        rt2 = _FakeScrollRuntime(move_on="scroll")
+        next_f, moved = gs_action._scroll_grid_page(rt2, frame_a)
+        self.assertTrue(moved)
+        self.assertIs(next_f, frame_b)
+        self.assertEqual(rt2.calls, ["scroll_in_place", "sleep:0.45", "scroll"])
+
+        # 3. scroll_in_place & scroll do not move -> falls back to swipe
+        rt3 = _FakeScrollRuntime(move_on="swipe")
+        next_f, moved = gs_action._scroll_grid_page(rt3, frame_a)
+        self.assertTrue(moved)
+        self.assertIs(next_f, frame_b)
+        self.assertEqual(rt3.calls, ["scroll_in_place", "sleep:0.45", "scroll", "swipe"])
+
+        # 4. Nothing moves (hit bottom) -> returns moved=False
+        rt4 = _FakeScrollRuntime(move_on=None)
+        _, moved = gs_action._scroll_grid_page(rt4, frame_a)
+        self.assertFalse(moved)
+        self.assertEqual(rt4.calls, ["scroll_in_place", "sleep:0.45", "scroll", "swipe"])
+
+    def test_post_row_signature_dedup_covers_selected_state_change(self) -> None:
+        from maapetit.agent.glen_sell_vision import GridSlot
+
+        def _make_slot(col: int, cx: int, cy: int) -> GridSlot:
+            return GridSlot(
+                row=0,
+                col=col,
+                cx=cx,
+                cy=cy,
+                score=0.95,
+                has_undonated_warn=False,
+                is_selected=False,
+                has_stack_number_hint=False,
+                cancel_btn_xy=(cx + 15, cy - 22),
+                stack_count_roi=(cx + 2, cy + 8, 34, 26),
+                selected_badge_roi=(cx - 28, cy - 36, 38, 26),
+            )
+
+        row_slots = [_make_slot(i, 920 + i * 70, 200) for i in range(4)]
+        before_frame = np.full((720, 1280, 3), 120, dtype=np.uint8)
+        after_frame = before_frame.copy()
+        # Simulate one slot in the row becoming selected (brighter highlight inside its tile)
+        after_frame[182:218, 972:1008] = 240
+
+        seen_rows = [gs_action._row_signature(before_frame, row_slots)]
+        # Before recording post-row signature, the mutated row looks unseen
+        post_sig = gs_action._row_signature(after_frame, row_slots)
+        self.assertFalse(gs_action._row_already_seen(post_sig, seen_rows))
+        # After appending post-row signature (as done in run_glen_auto_select_daily_fish),
+        # both pre-selection and post-selection appearances are recognized as already seen
+        seen_rows.append(post_sig)
+        self.assertTrue(gs_action._row_already_seen(gs_action._row_signature(before_frame, row_slots), seen_rows))
+        self.assertTrue(gs_action._row_already_seen(gs_action._row_signature(after_frame, row_slots), seen_rows))
+
 
 if __name__ == "__main__":
     unittest.main()

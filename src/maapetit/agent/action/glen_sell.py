@@ -52,7 +52,12 @@ from maapetit.agent.telemetry import record_task_metrics
 
 MAX_SCROLL_PAGES = 25
 SCROLL_DY = -120
-SCROLL_STEPS = 4
+SCROLL_STEPS = 5
+SCROLL_POST_DELAY_S = 0.45
+SWIPE_START_Y = 540
+SWIPE_END_Y = 240
+SWIPE_DURATION_MS = 450
+SWIPE_END_HOLD_MS = 120
 STAGNANT_SCROLL_LIMIT = 2
 MAX_DESELECT_RETRIES = 3
 MAX_ADJUST_ROUNDS = 15
@@ -164,6 +169,62 @@ def _ensure_creature_tab(runtime: Any, frame: Frame) -> Frame | None:
         return updated
     runtime.log("切换至「生物」页签失败，已安全退出。")
     return None
+
+
+def _scroll_grid_page(runtime: Any, prev_frame: Frame) -> tuple[Frame, bool]:
+    """Scroll the inventory grid using a 3-stage fallback: scroll_in_place -> scroll -> swipe.
+
+    Under Windows Win32Controller Seize mode, plain `scroll()` can bounce the pointer to
+    `(0, 0)` without scrolling the grid, whereas `scroll_in_place()` keeps the pointer over
+    the grid. Returns `(latest_frame, moved)`.
+    """
+    prev_fp = compute_grid_fingerprint(prev_frame)
+    latest_frame = prev_frame
+    sx, sy = GRID_SCROLL_XY
+
+    scroll_in_place = getattr(runtime, "scroll_in_place", None)
+    if callable(scroll_in_place) and not runtime.stopped:
+        ok = bool(scroll_in_place(sx, sy, dy=SCROLL_DY, steps=SCROLL_STEPS))
+        if ok and not runtime.stopped:
+            sleep_fn = getattr(runtime, "sleep", None)
+            if callable(sleep_fn):
+                sleep_fn(SCROLL_POST_DELAY_S)
+            if not runtime.stopped:
+                latest_frame = runtime.capture()
+                if not grid_frames_similar(prev_fp, compute_grid_fingerprint(latest_frame)):
+                    return (latest_frame, True)
+
+    scroll_fn = getattr(runtime, "scroll", None)
+    if callable(scroll_fn) and not runtime.stopped:
+        scroll_fn(
+            sx,
+            sy,
+            dy=SCROLL_DY,
+            steps=SCROLL_STEPS,
+            post_delay=SCROLL_POST_DELAY_S,
+        )
+        if not runtime.stopped:
+            latest_frame = runtime.capture()
+            if not grid_frames_similar(prev_fp, compute_grid_fingerprint(latest_frame)):
+                return (latest_frame, True)
+
+    swipe_fn = getattr(runtime, "swipe", None)
+    if callable(swipe_fn) and not runtime.stopped:
+        swipe_fn(
+            sx,
+            SWIPE_START_Y,
+            sx,
+            SWIPE_END_Y,
+            duration_ms=SWIPE_DURATION_MS,
+            end_hold_ms=SWIPE_END_HOLD_MS,
+            post_delay=SCROLL_POST_DELAY_S,
+        )
+        if not runtime.stopped:
+            latest_frame = runtime.capture()
+            if not grid_frames_similar(prev_fp, compute_grid_fingerprint(latest_frame)):
+                return (latest_frame, True)
+
+    return (latest_frame, False)
 
 
 def _group_slots_by_row(slots: list[GridSlot]) -> list[list[GridSlot]]:
@@ -318,29 +379,22 @@ def run_glen_auto_select_daily_fish(
                     break
                 frame = _process_single_slot(runtime, frame, slot, planner)
             seen_rows.append(row_sig)
+            post_row_sig = _row_signature(frame, row_slots)
+            if not _row_already_seen(post_row_sig, seen_rows):
+                seen_rows.append(post_row_sig)
 
         if runtime.stopped or not planner.has_pending_work:
             break
 
-        prev_fp = compute_grid_fingerprint(frame)
-        runtime.scroll(
-            GRID_SCROLL_XY[0],
-            GRID_SCROLL_XY[1],
-            dy=SCROLL_DY,
-            steps=SCROLL_STEPS,
-            post_delay=0.45,
-        )
+        frame, moved = _scroll_grid_page(runtime, frame)
         if runtime.stopped:
             break
-        next_frame = runtime.capture()
-        next_fp = compute_grid_fingerprint(next_frame)
-        frame = next_frame
-        if grid_frames_similar(prev_fp, next_fp):
+        if moved:
+            stagnant_scrolls = 0
+        else:
             stagnant_scrolls += 1
             if stagnant_scrolls >= STAGNANT_SCROLL_LIMIT:
                 break
-        else:
-            stagnant_scrolls = 0
 
     summary = planner.summary()
     stop_reason = "manual_stop" if runtime.stopped else "completed"
