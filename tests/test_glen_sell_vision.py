@@ -328,6 +328,29 @@ class GlenSellVisionFixtureTests(unittest.TestCase):
             self.assertGreaterEqual(roi[1], 424)
         self.assertGreaterEqual(gv.BUBBLE_SLIDER_QTY_ROI[1], 424)
 
+    def test_bubble_slider_min_xy_lands_on_left_yellow_track(self) -> None:
+        sx, sy = gv.BUBBLE_SLIDER_MIN_XY
+        # Must sit to the right of the `-` button and well outside the forbidden sell button ROI
+        self.assertGreater(sx, gv.SLIDER_MINUS_XY[0] + 20)
+        fx, fy, fw, fh = gv.FORBIDDEN_SELL_BUTTON_ROI
+        self.assertFalse(fx <= sx <= fx + fw and fy <= sy <= fy + fh)
+
+        # Verify a small neighborhood around BUBBLE_SLIDER_MIN_XY hits the bright yellow track
+        # on both fixture 1 (qty=1) and fixture 3 (qty=14)
+        for label, img in (("blackband_1", self.img_blackband), ("qty14", self.img_qty14)):
+            with self.subTest(fixture=label):
+                patch = img[sy - 6 : sy + 7, sx - 6 : sx + 7]
+                hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+                yellow_px = int(
+                    (
+                        (hsv[:, :, 0] >= 15)
+                        & (hsv[:, :, 0] <= 32)
+                        & (hsv[:, :, 1] > 120)
+                        & (hsv[:, :, 2] > 160)
+                    ).sum()
+                )
+                self.assertGreaterEqual(yellow_px, 15)
+
 
 if __name__ == "__main__":
     unittest.main()

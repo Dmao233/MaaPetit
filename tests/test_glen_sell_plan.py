@@ -467,6 +467,167 @@ class GlenSellActionSafetyTests(unittest.TestCase):
         self.assertTrue(gs_action._row_already_seen(gs_action._row_signature(before_frame, row_slots), seen_rows))
         self.assertTrue(gs_action._row_already_seen(gs_action._row_signature(after_frame, row_slots), seen_rows))
 
+    def test_adjust_quantity_jumps_slider_min_then_fine_tunes_or_falls_back(self) -> None:
+        from unittest.mock import patch
+        from maapetit.agent.glen_sell_vision import BUBBLE_SLIDER_MIN_XY, GridSlot, SLIDER_MINUS_XY, SLIDER_PLUS_XY
+
+        slot = GridSlot(
+            row=0,
+            col=0,
+            cx=920,
+            cy=200,
+            score=0.95,
+            has_undonated_warn=False,
+            is_selected=True,
+            has_stack_number_hint=True,
+            cancel_btn_xy=(935, 178),
+            stack_count_roi=(922, 208, 34, 26),
+            selected_badge_roi=(892, 164, 38, 26),
+        )
+
+        class _QtyRuntime:
+            stopped = False
+
+            def __init__(self, initial: int, *, slider_works: bool) -> None:
+                self.qty = initial
+                self.slider_works = slider_works
+                self.clicks: list[tuple[int, int]] = []
+
+            def click(self, x: int, y: int, *, post_delay: float = 0.25) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                if (x, y) == BUBBLE_SLIDER_MIN_XY:
+                    if self.slider_works:
+                        self.qty = 1
+                elif (x, y) == SLIDER_MINUS_XY:
+                    self.qty = max(1, self.qty - 1)
+                elif (x, y) == SLIDER_PLUS_XY:
+                    self.qty += 1
+                return True
+
+            def capture(self):
+                return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+        # 1. Large gap (30 -> 3): clicks slider min once (jumps to 1), then 2 `+` clicks
+        rt_jump = _QtyRuntime(30, slider_works=True)
+        with patch.object(gs_action, "read_selected_quantity", side_effect=lambda rt, _f, _s: rt.qty):
+            ok = gs_action._adjust_quantity_to_target(
+                rt_jump,
+                slot,
+                initial_qty=30,
+                target_qty=3,
+                minus_xy=SLIDER_MINUS_XY,
+                plus_xy=SLIDER_PLUS_XY,
+                slider_min_xy=BUBBLE_SLIDER_MIN_XY,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(rt_jump.qty, 3)
+        self.assertEqual(rt_jump.clicks, [BUBBLE_SLIDER_MIN_XY, SLIDER_PLUS_XY, SLIDER_PLUS_XY])
+
+        # 2. Slider click has no effect (99 -> 1): falls back cleanly to `-` stepping and converges
+        rt_fb = _QtyRuntime(99, slider_works=False)
+        with patch.object(gs_action, "read_selected_quantity", side_effect=lambda rt, _f, _s: rt.qty):
+            ok = gs_action._adjust_quantity_to_target(
+                rt_fb,
+                slot,
+                initial_qty=99,
+                target_qty=1,
+                minus_xy=SLIDER_MINUS_XY,
+                plus_xy=SLIDER_PLUS_XY,
+                slider_min_xy=BUBBLE_SLIDER_MIN_XY,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(rt_fb.qty, 1)
+        self.assertEqual(rt_fb.clicks[0], BUBBLE_SLIDER_MIN_XY)
+        self.assertEqual(rt_fb.clicks.count(SLIDER_MINUS_XY), 98)
+
+    def test_non_aquatic_tail_stop_ignores_top_insects_and_stops_after_12_tail_insects(self) -> None:
+        from unittest.mock import patch
+        from maapetit.agent.glen_sell_vision import GridSlot
+
+        def _make_slots(count: int) -> list[GridSlot]:
+            out: list[GridSlot] = []
+            for idx in range(count):
+                r, c = divmod(idx, 4)
+                cx, cy = 920 + c * 70, 90 + r * 70
+                out.append(
+                    GridSlot(
+                        row=r,
+                        col=c,
+                        cx=cx,
+                        cy=cy,
+                        score=0.95,
+                        has_undonated_warn=False,
+                        is_selected=False,
+                        has_stack_number_hint=True,
+                        cancel_btn_xy=(cx + 15, cy - 22),
+                        stack_count_roi=(cx + 2, cy + 8, 34, 26),
+                        selected_badge_roi=(cx - 28, cy - 36, 38, 26),
+                    )
+                )
+            return out
+
+        # 24 slots: 4 top insects (must NOT stop) -> 2 aquatic fish -> 14 tail insects (must stop at 12th)
+        outcomes = ["non_aquatic"] * 4 + ["aquatic"] * 2 + ["non_aquatic"] * 18
+        processed: list[int] = []
+
+        def _fake_process(_rt, frame, slot, _planner):
+            idx = slot.row * 4 + slot.col
+            processed.append(idx)
+            return (frame, outcomes[idx])
+
+        class _TailRuntime:
+            stopped = False
+
+            def __init__(self) -> None:
+                self.logs: list[str] = []
+                # Give each row distinct pixel values so row-signature dedup does not collapse rows
+                self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                for r in range(6):
+                    cy = 90 + r * 70
+                    self.frame[cy - 25 : cy + 25, 880:1180] = (r + 1) * 35
+
+            def capture(self):
+                return self.frame
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                del detail
+                self.logs.append(text)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fs.upsert_fishing_session(
+                session_id="s1",
+                mode="coastal",
+                started_at="2026-12-17T08:00:00+08:00",
+                day_key=fs.server_day_key(),
+                casts=5,
+                catches=5,
+                status="completed",
+                fish={"花鮨": 5},
+                root=root,
+                account_key="default",
+            )
+            rt = _TailRuntime()
+            with (
+                patch.object(gs_action, "is_multi_account_stats_enabled", return_value=False),
+                patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+                patch.object(gs_action, "is_creature_tab_selected", return_value=True),
+                patch.object(gs_action, "detect_grid_slots", return_value=_make_slots(24)),
+                patch.object(gs_action, "_process_single_slot", side_effect=_fake_process),
+                patch.object(gs_action, "_scroll_grid_page", side_effect=AssertionError("Should stop before scrolling")),
+            ):
+                res = gs_action.run_glen_auto_select_daily_fish(rt, {}, root=root)
+
+            self.assertTrue(res.succeeded)
+            # Processed: 4 top insects + 2 aquatic + 12 tail insects = 18 slots (stopped before slot 18..23)
+            self.assertEqual(len(processed), 18)
+            self.assertTrue(any("提前结束扫描" in line for line in rt.logs))
+
 
 if __name__ == "__main__":
     unittest.main()

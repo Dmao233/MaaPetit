@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -29,8 +29,10 @@ from maapetit.agent.glen_sell_plan import (
     SkipReason,
     SlotDecision,
     SlotObservation,
+    is_aquatic_category,
 )
 from maapetit.agent.glen_sell_vision import (
+    BUBBLE_SLIDER_MIN_XY,
     CREATURE_TAB_XY,
     FORBIDDEN_SELL_BUTTON_ROI,
     GRID_SCROLL_XY,
@@ -60,9 +62,13 @@ SWIPE_DURATION_MS = 450
 SWIPE_END_HOLD_MS = 120
 STAGNANT_SCROLL_LIMIT = 2
 MAX_DESELECT_RETRIES = 3
-MAX_ADJUST_ROUNDS = 15
-MAX_CLICKS_PER_ROUND = 5
+MAX_ADJUST_ROUNDS = 25
+MAX_CLICKS_PER_ROUND = 7
+SLIDER_JUMP_MIN_DIFF = 10
+NON_AQUATIC_TAIL_STOP_STREAK = 12
 ROW_SIGNATURE_MAD_THRESHOLD = 5.5
+
+SlotCategoryOutcome = Literal["aquatic", "non_aquatic", "unknown"]
 
 
 @dataclass(frozen=True)
@@ -120,11 +126,28 @@ def _adjust_quantity_to_target(
     target_qty: int,
     minus_xy: tuple[int, int],
     plus_xy: tuple[int, int],
+    slider_min_xy: tuple[int, int] = BUBBLE_SLIDER_MIN_XY,
 ) -> bool:
-    """Adjust selected quantity via `-`/`+` buttons and verify OCR == `target_qty`."""
+    """Adjust selected quantity via optional slider-min jump + `-`/`+` stepping, verifying OCR == `target_qty`."""
     current_qty: int | None = initial_qty
     if current_qty == target_qty:
         return True
+
+    # Optimization: when target is much smaller than current stock and closer to 1,
+    # click the leftmost end of the arc slider first to jump near 1, then fine-tune with `+`/`-`.
+    if (
+        current_qty - target_qty > SLIDER_JUMP_MIN_DIFF
+        and target_qty < (current_qty // 2)
+        and not runtime.stopped
+    ):
+        _safe_click(runtime, slider_min_xy[0], slider_min_xy[1], post_delay=0.28)
+        if not runtime.stopped:
+            jump_frame = runtime.capture()
+            jumped_qty = read_selected_quantity(runtime, jump_frame, slot)
+            if jumped_qty is not None and 1 <= jumped_qty < current_qty:
+                current_qty = jumped_qty
+                if current_qty == target_qty:
+                    return True
 
     for _ in range(MAX_ADJUST_ROUNDS):
         if runtime.stopped:
@@ -239,24 +262,24 @@ def _process_single_slot(
     frame: Frame,
     slot: GridSlot,
     planner: GlenSellPlanner,
-) -> Frame:
+) -> tuple[Frame, SlotCategoryOutcome]:
     """Inspect one grid slot and either leave it verified-selected or fail-closed deselected."""
     if slot.is_selected:
         planner.record_skip(SkipReason.ALREADY_SELECTED)
-        return frame
+        return (frame, "unknown")
 
     if planner.config.exclude_undonated and slot.has_undonated_warn:
         planner.record_skip(SkipReason.UNDONATED)
-        return frame
+        return (frame, "unknown")
 
     tile_stock = read_tile_stack_count(runtime, frame, slot)
     if tile_stock is not None and tile_stock <= planner.config.reserve_count:
         planner.record_skip(SkipReason.RESERVE_LIMIT)
-        return frame
+        return (frame, "unknown")
 
     _safe_click(runtime, slot.cx, slot.cy, post_delay=0.35)
     if runtime.stopped:
-        return frame
+        return (frame, "unknown")
 
     after_click = runtime.capture()
     bubble = inspect_detail_bubble(runtime, after_click, slot)
@@ -265,7 +288,14 @@ def _process_single_slot(
             _deselect_slot(runtime, slot)
             after_click = runtime.capture()
         planner.record_skip(SkipReason.LOW_CONFIDENCE)
-        return after_click
+        return (after_click, "unknown")
+
+    if is_aquatic_category(bubble.category):
+        category_outcome: SlotCategoryOutcome = "aquatic"
+    elif bubble.category and bubble.category.strip():
+        category_outcome = "non_aquatic"
+    else:
+        category_outcome = "unknown"
 
     obs = SlotObservation(
         name=bubble.canonical_name or bubble.raw_name,
@@ -289,7 +319,7 @@ def _process_single_slot(
                 )
             after_click = runtime.capture()
         planner.record_skip(reason)
-        return after_click
+        return (after_click, category_outcome)
 
     assert decision.stock is not None
     adjusted_ok = _adjust_quantity_to_target(
@@ -299,6 +329,7 @@ def _process_single_slot(
         target_qty=decision.target_qty,
         minus_xy=bubble.minus_btn_xy,
         plus_xy=bubble.plus_btn_xy,
+        slider_min_xy=bubble.slider_min_xy,
     )
     if not adjusted_ok:
         runtime.log(
@@ -306,14 +337,14 @@ def _process_single_slot(
         )
         _deselect_slot(runtime, slot)
         planner.record_skip(SkipReason.QUANTITY_VERIFY_FAILED)
-        return runtime.capture()
+        return (runtime.capture(), category_outcome)
 
     planner.commit_selection(decision)
     runtime.log(
         f"已勾选：{decision.canonical_name}({decision.stars}★) x{decision.target_qty} / 持有 {decision.stock}",
         detail=True,
     )
-    return runtime.capture()
+    return (runtime.capture(), category_outcome)
 
 
 def run_glen_auto_select_daily_fish(
@@ -358,9 +389,12 @@ def run_glen_auto_select_daily_fish(
 
     seen_rows: list[F32Array] = []
     stagnant_scrolls = 0
+    seen_any_aquatic = False
+    consecutive_non_aquatic = 0
+    tail_stopped = False
 
     for _page in range(MAX_SCROLL_PAGES):
-        if runtime.stopped or not planner.has_pending_work:
+        if runtime.stopped or not planner.has_pending_work or tail_stopped:
             break
 
         slots = detect_grid_slots(frame)
@@ -369,21 +403,32 @@ def run_glen_auto_select_daily_fish(
 
         row_groups = _group_slots_by_row(slots)
         for row_slots in row_groups:
-            if runtime.stopped or not planner.has_pending_work:
+            if runtime.stopped or not planner.has_pending_work or tail_stopped:
                 break
             row_sig = _row_signature(frame, row_slots)
             if _row_already_seen(row_sig, seen_rows):
                 continue
             for slot in row_slots:
-                if runtime.stopped or not planner.has_pending_work:
+                if runtime.stopped or not planner.has_pending_work or tail_stopped:
                     break
-                frame = _process_single_slot(runtime, frame, slot, planner)
+                frame, outcome = _process_single_slot(runtime, frame, slot, planner)
+                if outcome == "aquatic":
+                    seen_any_aquatic = True
+                    consecutive_non_aquatic = 0
+                elif outcome == "non_aquatic" and seen_any_aquatic:
+                    consecutive_non_aquatic += 1
+                    if consecutive_non_aquatic >= NON_AQUATIC_TAIL_STOP_STREAK:
+                        runtime.log(
+                            f"已越过水生生物区进入非水生生物尾部（连续 {consecutive_non_aquatic} 格非水生生物），提前结束扫描。"
+                        )
+                        tail_stopped = True
+                        break
             seen_rows.append(row_sig)
             post_row_sig = _row_signature(frame, row_slots)
             if not _row_already_seen(post_row_sig, seen_rows):
                 seen_rows.append(post_row_sig)
 
-        if runtime.stopped or not planner.has_pending_work:
+        if runtime.stopped or not planner.has_pending_work or tail_stopped:
             break
 
         frame, moved = _scroll_grid_page(runtime, frame)

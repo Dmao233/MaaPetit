@@ -62,6 +62,8 @@ BUBBLE_SLIDER_QTY_ROI = (625, 424, 220, 48)
 
 SLIDER_MINUS_XY = (623, 455)
 SLIDER_PLUS_XY = (845, 455)
+# Leftmost point of the yellow arc slider track (just right of `-` button, verified on real captures).
+BUBBLE_SLIDER_MIN_XY = (658, 480)
 
 # Safety reference only: MVP hard-locks against ever clicking inside this region.
 FORBIDDEN_SELL_BUTTON_ROI = (620, 625, 250, 90)
@@ -110,6 +112,7 @@ class DetailBubbleInfo:
     is_radiant: bool
     minus_btn_xy: tuple[int, int] = SLIDER_MINUS_XY
     plus_btn_xy: tuple[int, int] = SLIDER_PLUS_XY
+    slider_min_xy: tuple[int, int] = BUBBLE_SLIDER_MIN_XY
 
 
 def _clamp_roi(frame: Frame, roi: Sequence[int]) -> tuple[int, int, int, int]:
@@ -683,4 +686,5 @@ def inspect_detail_bubble(
         is_radiant=is_radiant,
         minus_btn_xy=SLIDER_MINUS_XY,
         plus_btn_xy=SLIDER_PLUS_XY,
+        slider_min_xy=BUBBLE_SLIDER_MIN_XY,
     )
