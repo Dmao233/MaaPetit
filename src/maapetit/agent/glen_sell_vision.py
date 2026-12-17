@@ -55,7 +55,10 @@ BUBBLE_UNDONATED_BADGE_ROI = (545, 80, 105, 45)
 BUBBLE_STAR_ARC_ROI = (555, 115, 60, 75)
 BUBBLE_NAME_ROI = (620, 185, 235, 58)
 BUBBLE_CATEGORY_ROI = (620, 240, 235, 46)
-BUBBLE_SLIDER_QTY_ROI = (630, 412, 215, 62)
+# Yellow slider quantity badge search band (y=418..472, x=625..845) for HSV blob detection.
+BUBBLE_SLIDER_QTY_SEARCH_ROI = (625, 418, 220, 54)
+# Fallback full-band OCR ROI starting at y=424 to stay strictly below the unit coin price row.
+BUBBLE_SLIDER_QTY_ROI = (625, 424, 220, 48)
 
 SLIDER_MINUS_XY = (623, 455)
 SLIDER_PLUS_XY = (845, 455)
@@ -350,28 +353,152 @@ def slot_visual_signature(frame: Frame, slot: GridSlot) -> F32Array:
     return cv2.resize(gray, (24, 24), interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
-def _locate_yellow_qty_bubble_roi(frame: Frame) -> tuple[int, int, int, int] | None:
-    """Locate the yellow circular quantity badge above the arc slider for tighter OCR."""
-    rx, ry, rw, rh = _clamp_roi(frame, BUBBLE_SLIDER_QTY_ROI)
+def _locate_yellow_qty_bubble_box(frame: Frame) -> tuple[int, int, int, int] | None:
+    """Locate the exact `(x, y, w, h)` bounding box of the yellow circular quantity badge."""
+    rx, ry, rw, rh = _clamp_roi(frame, BUBBLE_SLIDER_QTY_SEARCH_ROI)
     patch = frame[ry : ry + rh, rx : rx + rw]
     hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
     ymask = (
-        (hsv[:, :, 0] >= 16)
+        (hsv[:, :, 0] >= 15)
         & (hsv[:, :, 0] <= 32)
-        & (hsv[:, :, 1] >= 120)
-        & (hsv[:, :, 2] >= 170)
+        & (hsv[:, :, 1] > 120)
+        & (hsv[:, :, 2] > 150)
     ).astype(np.uint8) * 255
     num_labels, _, stats, _ = cv2.connectedComponentsWithStats(ymask)
     best: tuple[int, int, int, int, int] | None = None
     for idx in range(1, num_labels):
         x, y, w, h, area = stats[idx]
-        if 18 <= w <= 56 and 18 <= h <= 48 and area >= 280:
+        if 18 <= w <= 56 and 18 <= h <= 50 and 250 <= area <= 2200:
             if best is None or area > best[0]:
                 best = (int(area), int(rx + x), int(ry + y), int(w), int(h))
     if best is None:
         return None
     _, bx, by, bw, bh = best
-    return _clamp_roi(frame, (bx - 4, by - 4, bw + 8, bh + 8))
+    return _clamp_roi(frame, (bx, by, bw, bh))
+
+
+def _locate_yellow_qty_bubble_roi(frame: Frame) -> tuple[int, int, int, int] | None:
+    """Backward-compatible wrapper returning the tight yellow quantity badge ROI."""
+    return _locate_yellow_qty_bubble_box(frame)
+
+
+def _render_qty_bubble_for_only_rec(
+    frame: Frame,
+    bubble_box: tuple[int, int, int, int],
+) -> Frame:
+    """Extract bright white digits from the yellow bubble as black-on-white with white padding.
+
+    Bypasses PP-OCR DBNet's tendency to miss single-character white-on-yellow digits (`1`).
+    """
+    ax, ay, bw, bh = bubble_box
+    inset = 3 if bw > 10 and bh > 10 else 0
+    inner = _crop(frame, (ax + inset, ay + inset, max(4, bw - 2 * inset), max(4, bh - 2 * inset)))
+    hsv = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
+    white_digit_mask = (hsv[:, :, 2] > 210) & (hsv[:, :, 1] < 80)
+    canvas = np.full((inner.shape[0], inner.shape[1], 3), 255, dtype=np.uint8)
+    canvas[white_digit_mask] = 0
+    return cv2.copyMakeBorder(
+        canvas,
+        top=6,
+        bottom=6,
+        left=10,
+        right=10,
+        borderType=cv2.BORDER_CONSTANT,
+        value=(255, 255, 255),
+    )
+
+
+def _extract_only_rec_candidates(detail: object) -> list[tuple[str, float]]:
+    """Extract `(text, score)` pairs from a MaaFramework `RecognitionDetail` (including `only_rec`)."""
+    if detail is None:
+        return []
+    out: list[tuple[str, float]] = []
+
+    def _collect_item(item: object) -> None:
+        if item is None:
+            return
+        if isinstance(item, dict):
+            text = str(item.get("text") or "").strip()
+            raw_score: object = item.get("score", 1.0)
+        else:
+            text = str(getattr(item, "text", "") or "").strip()
+            raw_score = getattr(item, "score", 1.0)
+        if isinstance(raw_score, (int, float)):
+            score = float(raw_score)
+        else:
+            try:
+                score = float(str(raw_score).strip()) if raw_score not in (None, "") else 1.0
+            except ValueError:
+                score = 1.0
+        if text:
+            out.append((text, score))
+
+    for attr in ("filtered_results", "all_results"):
+        bucket = getattr(detail, attr, None)
+        if isinstance(bucket, (list, tuple)) and bucket:
+            for item in bucket:
+                _collect_item(item)
+            if out:
+                return out
+
+    best = getattr(detail, "best_result", None)
+    if best is not None:
+        _collect_item(best)
+        if out:
+            return out
+
+    raw = getattr(detail, "raw_detail", None)
+    if isinstance(raw, dict):
+        for key in ("filtered", "all"):
+            bucket = raw.get(key)
+            if isinstance(bucket, list):
+                for item in bucket:
+                    _collect_item(item)
+                if out:
+                    return out
+        best_raw = raw.get("best")
+        if best_raw is not None:
+            _collect_item(best_raw)
+    return out
+
+
+def _run_only_rec_int(
+    context: object,
+    image: Frame,
+    *,
+    roi: tuple[int, int, int, int] | None = None,
+    min_score: float = 0.25,
+) -> tuple[int | None, float]:
+    """Run MaaFramework `OCR` with `only_rec=True` and return `(parsed_int, best_score)`."""
+    run_recognition = getattr(context, "run_recognition", None)
+    if not callable(run_recognition):
+        return (None, 0.0)
+    h, w = image.shape[:2]
+    roi_list = [int(v) for v in roi] if roi is not None else [0, 0, int(w), int(h)]
+    override = {
+        "MaaPetit_Daily_OCR": {
+            "recognition": "OCR",
+            "only_rec": True,
+            "roi": roi_list,
+            "expected": [".*"],
+        }
+    }
+    try:
+        detail = run_recognition("MaaPetit_Daily_OCR", image, override)
+    except Exception:
+        return (None, 0.0)
+
+    candidates = _extract_only_rec_candidates(detail)
+    best_val: int | None = None
+    best_score = 0.0
+    for text, score in candidates:
+        if score < min_score:
+            continue
+        parsed = parse_positive_int_from_texts((text,))
+        if parsed is not None and score >= best_score:
+            best_val = parsed
+            best_score = score
+    return (best_val, best_score)
 
 
 # ---------------------------------------------------------------------------
@@ -463,13 +590,42 @@ def read_selected_quantity(
     frame: Frame,
     slot: GridSlot | None = None,
 ) -> int | None:
-    """Read the currently selected quantity from the yellow slider badge (or tile top capsule)."""
-    tight_roi = _locate_yellow_qty_bubble_roi(frame)
-    if tight_roi is not None:
-        hits = runtime.ocr(roi=tight_roi, frame=frame)
-        val = parse_positive_int_from_texts(_texts_from_hits(hits, min_score=0.25))
-        if val is not None:
-            return val
+    """Read the currently selected quantity from the yellow slider badge (or tile top capsule).
+
+    When running with a live MaaFramework `context`, uses `only_rec=True` on both a
+    black-on-white preprocessed crop and the raw inner ROI of the located yellow bubble
+    to bypass PP-OCR DBNet's single-digit `1` miss. Gracefully falls back to standard
+    `runtime.ocr()` when `context` is unavailable (e.g., offline tests).
+    """
+    bubble_box = _locate_yellow_qty_bubble_box(frame)
+    if bubble_box is not None:
+        ax, ay, bw, bh = bubble_box
+        inset = 3 if bw > 10 and bh > 10 else 0
+        inner_roi = _clamp_roi(frame, (ax + inset, ay + inset, max(4, bw - 2 * inset), max(4, bh - 2 * inset)))
+
+        context = getattr(runtime, "context", None)
+        if context is not None and callable(getattr(context, "run_recognition", None)):
+            preprocessed = _render_qty_bubble_for_only_rec(frame, bubble_box)
+            val_pre, score_pre = _run_only_rec_int(context, preprocessed)
+            val_raw, score_raw = _run_only_rec_int(context, frame, roi=inner_roi)
+            if val_pre is not None and val_raw is not None:
+                return val_pre if (val_pre == val_raw or score_pre >= score_raw) else val_raw
+            if val_pre is not None:
+                return val_pre
+            if val_raw is not None:
+                return val_raw
+
+        # Fallback for runtimes without `context` (or if `only_rec` returned nothing):
+        # clamp top edge >= 424 so the unit coin price row above can never bleed in.
+        safe_top = max(BUBBLE_SLIDER_QTY_ROI[1], ay)
+        safe_bottom = min(frame.shape[0], ay + bh)
+        if safe_bottom - safe_top >= 12:
+            safe_roi = _clamp_roi(frame, (ax, safe_top, bw, safe_bottom - safe_top))
+            hits = runtime.ocr(roi=safe_roi, frame=frame)
+            val = parse_positive_int_from_texts(_texts_from_hits(hits, min_score=0.25))
+            if val is not None:
+                return val
+
     hits = runtime.ocr(roi=BUBBLE_SLIDER_QTY_ROI, frame=frame)
     val = parse_positive_int_from_texts(_texts_from_hits(hits, min_score=0.25))
     if val is not None:

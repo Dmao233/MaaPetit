@@ -229,6 +229,105 @@ class GlenSellVisionFixtureTests(unittest.TestCase):
         )
         self.assertFalse(gv.is_glen_sell_screen(rt_buy_screen, self.img_main))
 
+    def test_yellow_qty_bubble_detection_and_only_rec_preprocessing(self) -> None:
+        self.assertIsNone(gv._locate_yellow_qty_bubble_box(self.img_main))
+        for label, img in (
+            ("blackband_1", self.img_blackband),
+            ("undonated_1", self.img_undonated),
+            ("qty14", self.img_qty14),
+        ):
+            with self.subTest(fixture=label):
+                box = gv._locate_yellow_qty_bubble_box(img)
+                self.assertIsNotNone(box)
+                assert box is not None
+                ax, ay, bw, bh = box
+                self.assertGreaterEqual(ay, 418)
+                self.assertLessEqual(ay + bh, 472)
+                self.assertTrue(18 <= bw <= 56)
+                self.assertTrue(18 <= bh <= 50)
+
+                rendered = gv._render_qty_bubble_for_only_rec(img, box)
+                # Verify 6px top/bottom and 10px left/right white padding and black foreground strokes
+                self.assertEqual(int(rendered[:6, :, :].min()), 255)
+                self.assertEqual(int(rendered[-6:, :, :].min()), 255)
+                self.assertEqual(int(rendered[:, :10, :].min()), 255)
+                self.assertEqual(int(rendered[:, -10:, :].min()), 255)
+                black_pixels = int((rendered[:, :, 0] == 0).sum())
+                self.assertGreater(black_pixels, 10)
+
+    def test_read_selected_quantity_prefers_only_rec_and_avoids_coin_row(self) -> None:
+        class _FakeDetail:
+            def __init__(self, text: str, score: float) -> None:
+                self.filtered_results = [_FakeHit(text, (0, 0, 20, 20), score)]
+                self.all_results = self.filtered_results
+                self.best_result = self.filtered_results[0]
+                self.raw_detail = {}
+
+        class _FakeContext:
+            def __init__(self, pre_text: str, raw_text: str, pre_score: float = 0.98, raw_score: float = 0.94) -> None:
+                self.pre_text = pre_text
+                self.raw_text = raw_text
+                self.pre_score = pre_score
+                self.raw_score = raw_score
+                self.calls: list[dict[str, object]] = []
+
+            def run_recognition(self, entry: str, image, override: dict[str, object]):
+                del entry
+                node_cfg = override["MaaPetit_Daily_OCR"]
+                assert isinstance(node_cfg, dict)
+                self.calls.append({"shape": image.shape, "override": node_cfg})
+                # Preprocessed crop is much smaller than the full 720x1280 frame
+                if image.shape[0] < 100:
+                    return _FakeDetail(self.pre_text, self.pre_score) if self.pre_text else None
+                return _FakeDetail(self.raw_text, self.raw_score) if self.raw_text else None
+
+        class _RuntimeWithContext:
+            def __init__(self, ctx: _FakeContext) -> None:
+                self.context = ctx
+                self.ocr_rois: list[tuple[int, int, int, int]] = []
+
+            def ocr(self, *, roi, frame=None):
+                del frame
+                self.ocr_rois.append(tuple(int(v) for v in roi))
+                return []
+
+        # 1. Single digit `1` via only_rec on fixture 1 & 2
+        for img in (self.img_blackband, self.img_undonated):
+            ctx = _FakeContext(pre_text="1", raw_text="1", pre_score=0.992, raw_score=0.939)
+            rt = _RuntimeWithContext(ctx)
+            qty = gv.read_selected_quantity(rt, img)
+            self.assertEqual(qty, 1)
+            self.assertEqual(len(ctx.calls), 2)
+            for call in ctx.calls:
+                self.assertTrue(call["override"]["only_rec"])  # type: ignore[index]
+            self.assertEqual(rt.ocr_rois, [])
+
+        # 2. Double digit `14` via only_rec on fixture 3 (even if preprocessed misses, raw inner ROI succeeds)
+        ctx14 = _FakeContext(pre_text="", raw_text="14", pre_score=0.0, raw_score=0.9999)
+        rt14 = _RuntimeWithContext(ctx14)
+        self.assertEqual(gv.read_selected_quantity(rt14, self.img_qty14), 14)
+
+        # 3. No-context fallback: every fallback ROI passed to runtime.ocr has top y >= 424 (strictly below coin row)
+        class _RecordingFallbackRuntime:
+            def __init__(self) -> None:
+                self.seen_rois: list[tuple[int, int, int, int]] = []
+
+            def ocr(self, *, roi, frame=None):
+                del frame
+                r = tuple(int(v) for v in roi)
+                self.seen_rois.append(r)
+                # Simulate coin row bleeding if ROI ever went above y=424
+                if r[1] < 424:
+                    return [_FakeHit("630", (790, 395, 50, 24), 0.99)]
+                return [_FakeHit("14", (798, 434, 28, 22), 0.95)]
+
+        fb_rt = _RecordingFallbackRuntime()
+        self.assertEqual(gv.read_selected_quantity(fb_rt, self.img_qty14), 14)
+        self.assertTrue(fb_rt.seen_rois)
+        for roi in fb_rt.seen_rois:
+            self.assertGreaterEqual(roi[1], 424)
+        self.assertGreaterEqual(gv.BUBBLE_SLIDER_QTY_ROI[1], 424)
+
 
 if __name__ == "__main__":
     unittest.main()
