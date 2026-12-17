@@ -1,0 +1,368 @@
+"""Automated Glen Shop daily-caught fish selection action (MVP: never clicks sell confirm).
+
+Reads today's 06:00-UTC+8 game-day fishing ledger for the current account, scans the
+4-column Creatures (`生物`) inventory grid in Glen Shop's sell screen, selects eligible
+slots, adjusts quantities to satisfy per-(species, star) reservations and optional daily
+quotas, and stops with items selected for manual review.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from maa.custom_action import CustomAction
+
+from maapetit.agent.client_config import parse_custom_param
+from maapetit.agent.daily.runtime import Runtime
+from maapetit.agent.fishing_stats import (
+    detect_account_key,
+    is_multi_account_stats_enabled,
+    load_today_fishing_record,
+)
+from maapetit.agent.glen_sell_plan import (
+    GlenSellConfig,
+    GlenSellPlanner,
+    GlenSellSummary,
+    SkipReason,
+    SlotDecision,
+    SlotObservation,
+)
+from maapetit.agent.glen_sell_vision import (
+    CREATURE_TAB_XY,
+    FORBIDDEN_SELL_BUTTON_ROI,
+    GRID_SCROLL_XY,
+    GridSlot,
+    compute_grid_fingerprint,
+    detect_grid_slots,
+    detect_tile_selected,
+    grid_frames_similar,
+    inspect_detail_bubble,
+    is_creature_tab_selected,
+    is_glen_sell_screen,
+    read_selected_quantity,
+    read_tile_stack_count,
+    slot_visual_signature,
+)
+from maapetit.agent.img_types import F32Array, Frame
+from maapetit.agent.registration import agent_action
+from maapetit.agent.telemetry import record_task_metrics
+
+MAX_SCROLL_PAGES = 25
+SCROLL_DY = -120
+SCROLL_STEPS = 4
+STAGNANT_SCROLL_LIMIT = 2
+MAX_DESELECT_RETRIES = 3
+MAX_ADJUST_ROUNDS = 15
+MAX_CLICKS_PER_ROUND = 5
+ROW_SIGNATURE_MAD_THRESHOLD = 5.5
+
+
+@dataclass(frozen=True)
+class GlenSellRunResult:
+    """Outcome of a single Glen Shop auto-selection run."""
+
+    succeeded: bool
+    stop_reason: str
+    summary: GlenSellSummary | None = None
+
+
+def _is_in_forbidden_sell_roi(x: int, y: int) -> bool:
+    fx, fy, fw, fh = FORBIDDEN_SELL_BUTTON_ROI
+    return fx <= x <= fx + fw and fy <= y <= fy + fh
+
+
+def _safe_click(runtime: Any, x: int, y: int, *, post_delay: float = 0.35) -> bool:
+    """Click `(x, y)` while hard-blocking any click inside the final sell confirmation button."""
+    ix, iy = int(x), int(y)
+    if _is_in_forbidden_sell_roi(ix, iy):
+        raise RuntimeError(f"安全拦截：禁止点击底部出售按钮区域 ({ix}, {iy})。")
+    return bool(runtime.click(ix, iy, post_delay=post_delay))
+
+
+def _row_signature(frame: Frame, row_slots: list[GridSlot]) -> F32Array:
+    """Concatenate visual signatures across one grid row for scroll-overlap deduplication."""
+    sigs = [slot_visual_signature(frame, slot) for slot in row_slots]
+    return np.concatenate([s.ravel() for s in sigs])
+
+
+def _row_already_seen(row_sig: F32Array, seen_rows: list[F32Array]) -> bool:
+    for prev in seen_rows:
+        if prev.shape == row_sig.shape and float(np.mean(np.abs(row_sig - prev))) <= ROW_SIGNATURE_MAD_THRESHOLD:
+            return True
+    return False
+
+
+def _deselect_slot(runtime: Any, slot: GridSlot) -> bool:
+    """Fail-closed helper: click the top-right orange `-` cancel button and verify deselection."""
+    for _ in range(MAX_DESELECT_RETRIES):
+        if runtime.stopped:
+            return False
+        _safe_click(runtime, slot.cancel_btn_xy[0], slot.cancel_btn_xy[1], post_delay=0.28)
+        frame = runtime.capture()
+        if not detect_tile_selected(frame, slot.cx, slot.cy):
+            return True
+    return False
+
+
+def _adjust_quantity_to_target(
+    runtime: Any,
+    slot: GridSlot,
+    *,
+    initial_qty: int,
+    target_qty: int,
+    minus_xy: tuple[int, int],
+    plus_xy: tuple[int, int],
+) -> bool:
+    """Adjust selected quantity via `-`/`+` buttons and verify OCR == `target_qty`."""
+    current_qty: int | None = initial_qty
+    if current_qty == target_qty:
+        return True
+
+    for _ in range(MAX_ADJUST_ROUNDS):
+        if runtime.stopped:
+            return False
+        if current_qty is None:
+            return False
+        diff = current_qty - target_qty
+        if diff == 0:
+            return True
+        if diff > 0:
+            clicks = min(diff, MAX_CLICKS_PER_ROUND)
+            for idx in range(clicks):
+                if runtime.stopped:
+                    return False
+                delay = 0.25 if idx == clicks - 1 else 0.10
+                _safe_click(runtime, minus_xy[0], minus_xy[1], post_delay=delay)
+        else:
+            clicks = min(-diff, MAX_CLICKS_PER_ROUND)
+            for idx in range(clicks):
+                if runtime.stopped:
+                    return False
+                delay = 0.25 if idx == clicks - 1 else 0.10
+                _safe_click(runtime, plus_xy[0], plus_xy[1], post_delay=delay)
+
+        frame = runtime.capture()
+        current_qty = read_selected_quantity(runtime, frame, slot)
+        if current_qty == target_qty:
+            return True
+    return False
+
+
+def _ensure_creature_tab(runtime: Any, frame: Frame) -> Frame | None:
+    """Ensure the `生物` (Creatures) tab is active, clicking the 3rd sidebar icon if needed."""
+    if is_creature_tab_selected(runtime, frame):
+        return frame
+    runtime.log("格连商店当前不在「生物」页签，尝试切换至「生物」页签。")
+    _safe_click(runtime, CREATURE_TAB_XY[0], CREATURE_TAB_XY[1], post_delay=0.55)
+    if runtime.stopped:
+        return None
+    updated = runtime.capture()
+    if is_creature_tab_selected(runtime, updated):
+        return updated
+    runtime.log("切换至「生物」页签失败，已安全退出。")
+    return None
+
+
+def _group_slots_by_row(slots: list[GridSlot]) -> list[list[GridSlot]]:
+    by_row: dict[int, list[GridSlot]] = {}
+    for slot in slots:
+        by_row.setdefault(slot.row, []).append(slot)
+    return [sorted(by_row[row_idx], key=lambda s: s.col) for row_idx in sorted(by_row)]
+
+
+def _process_single_slot(
+    runtime: Any,
+    frame: Frame,
+    slot: GridSlot,
+    planner: GlenSellPlanner,
+) -> Frame:
+    """Inspect one grid slot and either leave it verified-selected or fail-closed deselected."""
+    if slot.is_selected:
+        planner.record_skip(SkipReason.ALREADY_SELECTED)
+        return frame
+
+    if planner.config.exclude_undonated and slot.has_undonated_warn:
+        planner.record_skip(SkipReason.UNDONATED)
+        return frame
+
+    tile_stock = read_tile_stack_count(runtime, frame, slot)
+    if tile_stock is not None and tile_stock <= planner.config.reserve_count:
+        planner.record_skip(SkipReason.RESERVE_LIMIT)
+        return frame
+
+    _safe_click(runtime, slot.cx, slot.cy, post_delay=0.35)
+    if runtime.stopped:
+        return frame
+
+    after_click = runtime.capture()
+    bubble = inspect_detail_bubble(runtime, after_click, slot)
+    if bubble is None:
+        if detect_tile_selected(after_click, slot.cx, slot.cy):
+            _deselect_slot(runtime, slot)
+            after_click = runtime.capture()
+        planner.record_skip(SkipReason.LOW_CONFIDENCE)
+        return after_click
+
+    obs = SlotObservation(
+        name=bubble.canonical_name or bubble.raw_name,
+        category=bubble.category,
+        stars=bubble.stars,
+        stock=bubble.selected_qty,
+        is_undonated=bubble.is_undonated or slot.has_undonated_warn,
+        is_radiant=bubble.is_radiant,
+        confidence_ok=True,
+        tile_stock=tile_stock,
+    )
+    decision: SlotDecision = planner.evaluate(obs)
+    if decision.action == "SKIP":
+        reason = decision.reason or SkipReason.LOW_CONFIDENCE
+        if detect_tile_selected(after_click, slot.cx, slot.cy):
+            deselected = _deselect_slot(runtime, slot)
+            if not deselected:
+                runtime.log(
+                    f"警告：格子 ({slot.row},{slot.col}) 跳过原因={reason.value}，取消选中未确认成功。",
+                    detail=True,
+                )
+            after_click = runtime.capture()
+        planner.record_skip(reason)
+        return after_click
+
+    assert decision.stock is not None
+    adjusted_ok = _adjust_quantity_to_target(
+        runtime,
+        slot,
+        initial_qty=decision.stock,
+        target_qty=decision.target_qty,
+        minus_xy=bubble.minus_btn_xy,
+        plus_xy=bubble.plus_btn_xy,
+    )
+    if not adjusted_ok:
+        runtime.log(
+            f"警告：{decision.canonical_name}({decision.stars}★) 调整数量至 {decision.target_qty} 校验失败，执行 Fail-Closed 取消选中。"
+        )
+        _deselect_slot(runtime, slot)
+        planner.record_skip(SkipReason.QUANTITY_VERIFY_FAILED)
+        return runtime.capture()
+
+    planner.commit_selection(decision)
+    runtime.log(
+        f"已勾选：{decision.canonical_name}({decision.stars}★) x{decision.target_qty} / 持有 {decision.stock}",
+        detail=True,
+    )
+    return runtime.capture()
+
+
+def run_glen_auto_select_daily_fish(
+    runtime: Any,
+    params: dict[str, Any] | None = None,
+    *,
+    root: Path | None = None,
+) -> GlenSellRunResult:
+    """Execute the Glen Shop daily-caught fish auto-selection loop (never clicks sell)."""
+    config = GlenSellConfig.from_params(params)
+    frame = runtime.capture()
+    if runtime.stopped:
+        return GlenSellRunResult(False, "manual_stop")
+
+    account_key: str | None = None
+    if is_multi_account_stats_enabled(root):
+        account_key = detect_account_key(runtime, frame=frame, root=root)
+    record = load_today_fishing_record(account_key=account_key, root=root)
+    if not record.has_records:
+        runtime.log(
+            f"今日（{record.day_key}）暂无可出售的非焕彩钓获记录，格连自动勾选已安全退出。"
+        )
+        return GlenSellRunResult(
+            True,
+            "no_today_records",
+            summary=GlenSellPlanner(record, config).summary(),
+        )
+
+    if not is_glen_sell_screen(runtime, frame):
+        runtime.log("未检测到格连商店出售界面（需左上角「格连商店」与左下角「买东西」），请先打开格连商店出售页。")
+        return GlenSellRunResult(False, "not_glen_sell_screen")
+
+    tab_frame = _ensure_creature_tab(runtime, frame)
+    if tab_frame is None:
+        return GlenSellRunResult(False, "creature_tab_unavailable")
+    frame = tab_frame
+
+    planner = GlenSellPlanner(record, config)
+    runtime.log(
+        f"开始格连自动勾选当日钓获鱼（日期 {record.day_key}，今日非焕彩鱼种 {len(planner.initial_quota)} 种共 {record.total_non_radiant} 条，模式 {config.quota_mode.value}，留存 {config.reserve_count} 条，绝不自动点击出售）。"
+    )
+
+    seen_rows: list[F32Array] = []
+    stagnant_scrolls = 0
+
+    for _page in range(MAX_SCROLL_PAGES):
+        if runtime.stopped or not planner.has_pending_work:
+            break
+
+        slots = detect_grid_slots(frame)
+        if not slots:
+            break
+
+        row_groups = _group_slots_by_row(slots)
+        for row_slots in row_groups:
+            if runtime.stopped or not planner.has_pending_work:
+                break
+            row_sig = _row_signature(frame, row_slots)
+            if _row_already_seen(row_sig, seen_rows):
+                continue
+            for slot in row_slots:
+                if runtime.stopped or not planner.has_pending_work:
+                    break
+                frame = _process_single_slot(runtime, frame, slot, planner)
+            seen_rows.append(row_sig)
+
+        if runtime.stopped or not planner.has_pending_work:
+            break
+
+        prev_fp = compute_grid_fingerprint(frame)
+        runtime.scroll(
+            GRID_SCROLL_XY[0],
+            GRID_SCROLL_XY[1],
+            dy=SCROLL_DY,
+            steps=SCROLL_STEPS,
+            post_delay=0.45,
+        )
+        if runtime.stopped:
+            break
+        next_frame = runtime.capture()
+        next_fp = compute_grid_fingerprint(next_frame)
+        frame = next_frame
+        if grid_frames_similar(prev_fp, next_fp):
+            stagnant_scrolls += 1
+            if stagnant_scrolls >= STAGNANT_SCROLL_LIMIT:
+                break
+        else:
+            stagnant_scrolls = 0
+
+    summary = planner.summary()
+    stop_reason = "manual_stop" if runtime.stopped else "completed"
+    runtime.log(summary.format_zh())
+    return GlenSellRunResult(
+        succeeded=not runtime.stopped,
+        stop_reason=stop_reason,
+        summary=summary,
+    )
+
+
+@agent_action("maapetit.glen_auto_select_daily_fish")
+class GlenAutoSelectDailyFishAction(CustomAction):
+    """Auto-select today's caught fish in Glen Shop without clicking the final sell button."""
+
+    def run(self, context, argv):
+        params = parse_custom_param(getattr(argv, "custom_action_param", None), "格连自动勾选当日钓获鱼参数")
+        runtime = Runtime(context, allow_background=False)
+        result = run_glen_auto_select_daily_fish(runtime, params)
+        record_task_metrics(
+            selected_slots=result.summary.selected_slots if result.summary else 0,
+            selected_total_qty=result.summary.selected_total_qty if result.summary else 0,
+            stop_reason=result.stop_reason,
+        )
+        return result.succeeded

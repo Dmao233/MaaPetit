@@ -608,5 +608,20 @@
   "option.MacGacha.input.app.label": "MacGacha 应用路径",
   "option.MacGacha.input.game_id.label": "游戏 ID（留空自动识别）",
   "option.MacGacha.input.data_dir.label": "MacGacha 数据目录（可选）",
-  "option.ShopItemScan_PublishIdentity.input.author_name.placeholder": "最多 15 字"
+  "option.ShopItemScan_PublishIdentity.input.author_name.placeholder": "最多 15 字",
+  "task.glen_auto_select_daily_fish.label": "格连自动勾选当日钓获鱼",
+  "task.glen_auto_select_daily_fish.description": "读取当前账号今日（06:00 刷新）钓鱼统计，在格连商店「生物」出售页自动勾选并调整当日钓获鱼的出售数量。仅自动勾选，绝不点击最终「出售物品」确认按钮。",
+  "option.GlenSell_QuotaMode.label": "勾选配额模式",
+  "option.GlenSell_QuotaMode.description": "控制同一种鱼的勾选数量上限：按今日钓获条数配额封顶，或对该鱼种所有合规格不限条数（仍遵守留存保护）。",
+  "option.GlenSell_QuotaMode.case.today_quota": "按今日钓获数配额封顶（默认）",
+  "option.GlenSell_QuotaMode.case.unlimited": "无限制（当日钓获鱼种全部合规格）",
+  "option.GlenSell_ExcludeUndonated.label": "排除未捐赠生物",
+  "option.GlenSell_ExcludeUndonated.description": "默认开启：自动跳过格子左下角带黄色感叹号或详情页标注「未捐赠」的鱼。",
+  "option.GlenSell_ExcludeRadiant.label": "排除焕彩个体",
+  "option.GlenSell_ExcludeRadiant.description": "默认开启：按详情页文本识别自动跳过焕彩（炫彩）鱼，并配合单格留存数量兜底保护底档。",
+  "option.GlenSell_ReserveCount.label": "各种鱼背包留存数量",
+  "option.GlenSell_ReserveCount.description": "按每个背包格子独立保留的最少条数（默认 1 条；同种不同星级或同种同星独立格子均各自保留，永不清空单格底档）。",
+  "option.GlenSell_ReserveCount.input.reserve_count.label": "单格留存条数",
+  "option.GlenSell_ReserveCount.input.reserve_count.description": "填写 0~999 的整数；0 表示不留存，默认 1 表示每个背包格子各自至少留 1 条。",
+  "option.GlenSell_ReserveCount.input.reserve_count.pattern_msg": "请输入 0 到 999 之间的整数。"
 }

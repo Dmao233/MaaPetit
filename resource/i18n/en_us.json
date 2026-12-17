@@ -608,5 +608,20 @@
   "option.MacGacha.input.app.label": "MacGacha Application Path",
   "option.MacGacha.input.game_id.label": "Game ID (Auto-detect if empty)",
   "option.MacGacha.input.data_dir.label": "MacGacha Data Directory (Optional)",
-  "option.ShopItemScan_PublishIdentity.input.author_name.placeholder": "Up to 15 characters"
+  "option.ShopItemScan_PublishIdentity.input.author_name.placeholder": "Up to 15 characters",
+  "task.glen_auto_select_daily_fish.label": "Glen Shop Auto-Select Today's Fish",
+  "task.glen_auto_select_daily_fish.description": "Reads today's (06:00 reset) fishing stats for the current account and automatically selects & adjusts sell quantities in Glen Shop's Creatures sell tab. Selection only—never clicks the final Sell button.",
+  "option.GlenSell_QuotaMode.label": "Selection Quota Mode",
+  "option.GlenSell_QuotaMode.description": "Cap selected count per species by today's non-radiant catch count, or select all eligible slots of today's caught species (still honoring reserve count).",
+  "option.GlenSell_QuotaMode.case.today_quota": "Cap by today's catch quota (Default)",
+  "option.GlenSell_QuotaMode.case.unlimited": "Unlimited (all eligible slots of today's species)",
+  "option.GlenSell_ExcludeUndonated.label": "Exclude Undonated Creatures",
+  "option.GlenSell_ExcludeUndonated.description": "Enabled by default: skips fish marked with the yellow warning badge or the Undonated tag.",
+  "option.GlenSell_ExcludeRadiant.label": "Exclude Radiant Individuals",
+  "option.GlenSell_ExcludeRadiant.description": "Enabled by default: skips radiant fish detected via detail-bubble text, backed by per-slot reserve protection.",
+  "option.GlenSell_ReserveCount.label": "Inventory Reserve Count",
+  "option.GlenSell_ReserveCount.description": "Minimum count kept independently in every inventory slot (default 1; each star tier and any separate slot of the same species keeps its own reserve and is never emptied).",
+  "option.GlenSell_ReserveCount.input.reserve_count.label": "Reserve Per Slot",
+  "option.GlenSell_ReserveCount.input.reserve_count.description": "Enter an integer from 0 to 999 (0 keeps none; default 1 keeps at least 1 independently in every slot).",
+  "option.GlenSell_ReserveCount.input.reserve_count.pattern_msg": "Please enter an integer between 0 and 999."
 }
