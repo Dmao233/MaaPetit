@@ -90,8 +90,8 @@
               "file": "manual/features/pond-fishing.md",
               "title": { "zh-cn": "鱼塘自动钓鱼", "en-us": "Pond Auto-Fishing" },
               "description": {
-                "zh-cn": "沿鱼塘岸边白线路线自动巡逻钓鱼：路线铺法、环形闭环最佳实践、参数选项与排障。",
-                "en-us": "Pondside white-line auto-fishing: track layout, closed-loop best practices, options, and troubleshooting."
+                "zh-cn": "沿鱼塘岸边白线或水岸线自动巡逻钓鱼：路线铺法、环形闭环最佳实践、参数选项与排障。",
+                "en-us": "Pondside white-line or water-edge auto-fishing: track layout, closed-loop best practices, options, and troubleshooting."
               }
             },
             {
@@ -241,6 +241,15 @@
           "description": {
             "zh-cn": "编写自定义 Action / Recognition、前后台协同控制、寻路与 ONNX 推理模块。",
             "en-us": "Writing custom actions and recognitions, cooperative task control, navigation, and ONNX inference."
+          }
+        },
+        {
+          "slug": "develop/game-audio",
+          "file": "develop/game-audio.md",
+          "title": { "zh-cn": "游戏音频采集", "en-us": "Game Audio Capture" },
+          "description": {
+            "zh-cn": "共享音频采集组件：进程与系统回环、20 ms 音频块接口、时间戳语义、性能与隐私边界。",
+            "en-us": "The shared audio capture: process and system loopback, the 20 ms block interface, timestamp semantics, performance, and privacy."
           }
         },
         {
