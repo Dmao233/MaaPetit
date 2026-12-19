@@ -27,6 +27,17 @@
               }
             }
           }
+        },
+        {
+          "name": "all_species",
+          "label": "$option.GlenSell_QuotaMode.case.all_species",
+          "pipeline_override": {
+            "MaaPetit_GlenAutoSelectDailyFish": {
+              "custom_action_param": {
+                "quota_mode": "all_species"
+              }
+            }
+          }
         }
       ]
     },

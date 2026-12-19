@@ -26,6 +26,7 @@ class QuotaMode(StrEnum):
 
     TODAY_QUOTA = "today_quota"
     UNLIMITED = "unlimited"
+    ALL_SPECIES = "all_species"
 
 
 class SkipReason(StrEnum):
@@ -43,6 +44,7 @@ class SkipReason(StrEnum):
     RESERVE_LIMIT = "reserve_limit"
     QUOTA_EXHAUSTED = "quota_exhausted"
     QUANTITY_VERIFY_FAILED = "quantity_verify_failed"
+    DESELECT_FAILED = "deselect_failed"
 
 
 SKIP_REASON_ZH: dict[SkipReason, str] = {
@@ -58,6 +60,7 @@ SKIP_REASON_ZH: dict[SkipReason, str] = {
     SkipReason.RESERVE_LIMIT: "留存数量保护",
     SkipReason.QUOTA_EXHAUSTED: "今日配额已满",
     SkipReason.QUANTITY_VERIFY_FAILED: "调数复核失败(已撤销)",
+    SkipReason.DESELECT_FAILED: "取消选中失败(已中止)",
 }
 
 
@@ -77,15 +80,27 @@ class GlenSellConfig:
         if self.reserve_count < 0:
             raise ValueError(f"reserve_count 不能为负数：{self.reserve_count}")
 
+    @property
+    def effective_reserve_count(self) -> int:
+        """Minimum per-slot reserve enforced during planning.
+
+        In `ALL_SPECIES` clearance mode, every inventory slot is hard-guaranteed to keep
+        at least 1 fish even if `reserve_count` was configured as 0.
+        """
+        if self.quota_mode == QuotaMode.ALL_SPECIES:
+            return max(1, self.reserve_count)
+        return self.reserve_count
+
     @classmethod
     def from_params(cls, params: dict[str, object] | None) -> GlenSellConfig:
         raw = params if isinstance(params, dict) else {}
         mode_raw = str(raw.get("quota_mode") or QuotaMode.TODAY_QUOTA.value).strip().lower()
-        quota_mode = (
-            QuotaMode.UNLIMITED
-            if mode_raw == QuotaMode.UNLIMITED.value
-            else QuotaMode.TODAY_QUOTA
-        )
+        if mode_raw == QuotaMode.UNLIMITED.value:
+            quota_mode = QuotaMode.UNLIMITED
+        elif mode_raw == QuotaMode.ALL_SPECIES.value:
+            quota_mode = QuotaMode.ALL_SPECIES
+        else:
+            quota_mode = QuotaMode.TODAY_QUOTA
         exclude_undonated = bool(raw.get("exclude_undonated", True))
         exclude_radiant = bool(raw.get("exclude_radiant", True))
         reserve_raw = raw.get("reserve_count", 1)
@@ -206,6 +221,11 @@ class GlenSellSummary:
         if self.quota_mode == QuotaMode.TODAY_QUOTA and leftover:
             rem_text = ", ".join(f"{k}x{v}" for k, v in sorted(leftover.items()))
             parts.append(f"剩余未匹配配额：{rem_text}")
+        preselected = self.skip_counts.get(SkipReason.ALREADY_SELECTED, 0)
+        if self.quota_mode == QuotaMode.TODAY_QUOTA and preselected > 0:
+            parts.append(
+                f"注意：发现 {preselected} 格在启动前已手动预选（未计入今日配额扣减），出售前请人工核对总数"
+            )
         return " | ".join(parts)
 
 
@@ -240,6 +260,8 @@ class GlenSellPlanner:
 
     @property
     def has_pending_work(self) -> bool:
+        if self.config.quota_mode == QuotaMode.ALL_SPECIES:
+            return True
         if not self.initial_quota:
             return False
         if self.config.quota_mode == QuotaMode.UNLIMITED:
@@ -291,7 +313,7 @@ class GlenSellPlanner:
                 stock=stock,
             )
 
-        if self.initial_quota.get(canonical, 0) <= 0:
+        if self.config.quota_mode != QuotaMode.ALL_SPECIES and self.initial_quota.get(canonical, 0) <= 0:
             return SlotDecision(
                 action="SKIP",
                 reason=SkipReason.NOT_CAUGHT_TODAY,
@@ -300,11 +322,11 @@ class GlenSellPlanner:
                 stock=stock,
             )
 
-        # Hard invariant: `reserve_count` is enforced independently per inventory slot
+        # Hard invariant: `effective_reserve_count` is enforced independently per inventory slot
         # (never pooled across slots). Even when the same (species, stars) occupies
         # multiple slots (e.g. a normal stack and an unlabelled radiant stack), every
-        # slot retains at least `reserve_count` fish and is never emptied.
-        sellable = stock - self.config.reserve_count
+        # slot retains at least `effective_reserve_count` fish and is never emptied.
+        sellable = stock - self.config.effective_reserve_count
         if sellable <= 0:
             return SlotDecision(
                 action="SKIP",
@@ -347,6 +369,14 @@ class GlenSellPlanner:
         if self.config.quota_mode == QuotaMode.TODAY_QUOTA:
             rem = self.remaining_quota.get(decision.canonical_name, 0)
             self.remaining_quota[decision.canonical_name] = max(0, rem - decision.target_qty)
+
+    def note_preselected_quota(self, species_name: str | None, qty: int) -> None:
+        """Deduct a known pre-selected quantity from `remaining_quota` in `TODAY_QUOTA` mode."""
+        if self.config.quota_mode != QuotaMode.TODAY_QUOTA or qty <= 0:
+            return
+        canon = canonicalize_known_fish(species_name) or str(species_name or "").strip()
+        if canon and canon in self.remaining_quota:
+            self.remaining_quota[canon] = max(0, self.remaining_quota[canon] - int(qty))
 
     def record_skip(self, reason: SkipReason) -> None:
         """Record a skipped slot reason for summary reporting."""

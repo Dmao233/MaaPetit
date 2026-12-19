@@ -3,11 +3,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import cv2
 
 from maapetit.agent import glen_sell_vision as gv
+from maapetit.agent.task_control import TaskStopped
+from maapetit.agent.vision import read_image
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "glen_sell"
 FIXTURE_MAIN = FIXTURE_DIR / "glen_sell_0_main.png"
@@ -45,10 +50,10 @@ class _MockOcrRuntime:
 class GlenSellVisionFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.img_main = cv2.imread(str(FIXTURE_MAIN), cv2.IMREAD_COLOR)
-        cls.img_blackband = cv2.imread(str(FIXTURE_BLACKBAND), cv2.IMREAD_COLOR)
-        cls.img_undonated = cv2.imread(str(FIXTURE_UNDONATED), cv2.IMREAD_COLOR)
-        cls.img_qty14 = cv2.imread(str(FIXTURE_QTY14), cv2.IMREAD_COLOR)
+        cls.img_main = read_image(FIXTURE_MAIN, cv2.IMREAD_COLOR)
+        cls.img_blackband = read_image(FIXTURE_BLACKBAND, cv2.IMREAD_COLOR)
+        cls.img_undonated = read_image(FIXTURE_UNDONATED, cv2.IMREAD_COLOR)
+        cls.img_qty14 = read_image(FIXTURE_QTY14, cv2.IMREAD_COLOR)
         for name, img in (
             ("main", cls.img_main),
             ("blackband", cls.img_blackband),
@@ -60,7 +65,7 @@ class GlenSellVisionFixtureTests(unittest.TestCase):
 
     def test_all_fixtures_have_uid_region_masked_black(self) -> None:
         for path in (FIXTURE_MAIN, FIXTURE_BLACKBAND, FIXTURE_UNDONATED, FIXTURE_QTY14):
-            img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            img = read_image(path, cv2.IMREAD_COLOR)
             assert img is not None
             uid_strip = img[720 - 55 :, 1280 - 280 :]
             self.assertEqual(int(uid_strip.max()), 0, f"UID region not masked in {path.name}")
@@ -350,6 +355,33 @@ class GlenSellVisionFixtureTests(unittest.TestCase):
                     ).sum()
                 )
                 self.assertGreaterEqual(yellow_px, 15)
+
+    def test_load_undonated_warn_template_supports_non_ascii_path(self) -> None:
+        src_tpl = gv.app_root() / gv._WARN_TEMPLATE_REL_PATH
+        self.assertTrue(src_tpl.is_file())
+        with tempfile.TemporaryDirectory() as tmp:
+            cn_root = Path(tmp) / "中文路径_测试目录"
+            dst_tpl = cn_root / gv._WARN_TEMPLATE_REL_PATH
+            dst_tpl.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_tpl, dst_tpl)
+            gv.load_undonated_warn_template.cache_clear()
+            try:
+                with patch.object(gv, "app_root", return_value=cn_root):
+                    tpl = gv.load_undonated_warn_template()
+                self.assertIsNotNone(tpl)
+                assert tpl is not None
+                self.assertGreater(tpl.size, 0)
+            finally:
+                gv.load_undonated_warn_template.cache_clear()
+
+    def test_run_only_rec_int_reraises_task_stopped(self) -> None:
+        class _StoppedContext:
+            def run_recognition(self, entry: str, image, override: dict[str, object]):
+                del entry, image, override
+                raise TaskStopped("任务已停止")
+
+        with self.assertRaises(TaskStopped):
+            gv._run_only_rec_int(_StoppedContext(), self.img_blackband)
 
 
 if __name__ == "__main__":

@@ -6,13 +6,14 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-import cv2
 import numpy as np
 
 from maapetit.agent import fishing_stats as fs
 from maapetit.agent.action import glen_sell as gs_action
 from maapetit.agent.daily.clock import server_day_key
+from maapetit.agent.game_view import DisplayProfile, GameViewport
 from maapetit.agent.glen_sell_plan import (
     GlenSellConfig,
     GlenSellPlanner,
@@ -21,11 +22,11 @@ from maapetit.agent.glen_sell_plan import (
     SlotObservation,
     reconcile_stock_count,
 )
-from maapetit.agent.glen_sell_vision import FORBIDDEN_SELL_BUTTON_ROI
+from maapetit.agent.glen_sell_vision import DetailBubbleInfo, FORBIDDEN_SELL_BUTTON_ROI, GridSlot
 
 
 class TodayFishingRecordTests(unittest.TestCase):
-    def test_load_today_record_with_radiant_and_new_fish(self) -> None:
+    def test_load_today_record_with_radiant_fish(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             day = "2026-12-17"
@@ -41,7 +42,6 @@ class TodayFishingRecordTests(unittest.TestCase):
                 status="completed",
                 fish={"花鮨": 6, "黑带软棘鱼": 3},
                 radiant_fish={"花鮨": 1},
-                new_fish={"黑带软棘鱼": 1},
                 root=root,
                 account_key="CN:123456789",
             )
@@ -61,7 +61,6 @@ class TodayFishingRecordTests(unittest.TestCase):
             self.assertEqual(record.account_key, "CN:123456789")
             self.assertEqual(record.fish, {"花鮨": 6, "黑带软棘鱼": 3})
             self.assertEqual(record.radiant_fish, {"花鮨": 1})
-            self.assertEqual(record.new_fish, {"黑带软棘鱼": 1})
             self.assertEqual(record.non_radiant_fish, {"花鮨": 5, "黑带软棘鱼": 3})
             self.assertEqual(record.unidentified_catches, 1)
             self.assertEqual(record.session_count, 1)
@@ -69,7 +68,7 @@ class TodayFishingRecordTests(unittest.TestCase):
             # Read-only guarantee: file untouched
             self.assertEqual(ledger_path.read_bytes(), before_bytes)
 
-    def test_backward_compatible_with_legacy_ledger_without_new_fish(self) -> None:
+    def test_backward_compatible_with_legacy_ledger_without_radiant_fish(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             day = "2026-12-17"
@@ -91,7 +90,6 @@ class TodayFishingRecordTests(unittest.TestCase):
             record = fs.load_today_fishing_record(day_key=day, root=root)
             self.assertEqual(record.fish, {"草鱼": 4})
             self.assertEqual(record.radiant_fish, {})
-            self.assertEqual(record.new_fish, {})
             self.assertEqual(record.non_radiant_fish, {"草鱼": 4})
             self.assertEqual(record.session_count, 1)
 
@@ -114,26 +112,6 @@ class TodayFishingRecordTests(unittest.TestCase):
         self.assertEqual(server_day_key(before_reset), "2026-12-16")
         self.assertEqual(server_day_key(at_reset), "2026-12-17")
 
-    def test_tracker_records_new_fish_map(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            tracker = fs.FishingSessionTracker(
-                mode="coastal",
-                root=root,
-                account_key="default",
-                min_flush_interval_s=0.0,
-            )
-            tracker.casts = 2
-            tracker.catches = 2
-            tracker.fish["彩虹鱥"] += 1
-            tracker.fish["花鮨"] += 1
-            tracker.note_new_catch("彩虹鱥")
-            tracker.upgrade_recent_catch("花鮨", is_new=True)
-            tracker.flush(force=True)
-
-            rec = fs.load_today_fishing_record(day_key=tracker.day_key, root=root)
-            self.assertEqual(rec.new_fish, {"彩虹鱥": 1, "花鮨": 1})
-
 
 class GlenSellPlannerTests(unittest.TestCase):
     def _make_record(
@@ -149,7 +127,6 @@ class GlenSellPlannerTests(unittest.TestCase):
             account_key="CN:123456789",
             fish=dict(fish),
             radiant_fish=dict(rad),
-            new_fish={},
             non_radiant_fish=non_rad,
             unidentified_catches=0,
             session_count=1,
@@ -307,6 +284,73 @@ class GlenSellPlannerTests(unittest.TestCase):
         self.assertEqual(planner.remaining_quota["花鮨"], 3)
         self.assertEqual(planner.selected_slots, 0)
 
+    def test_all_species_clearance_mode_ignores_today_record_and_enforces_per_slot_min_reserve_1(self) -> None:
+        # Empty today record: ALL_SPECIES still has pending work and selects any known fish
+        empty_rec = self._make_record({})
+        cfg_zero = GlenSellConfig.from_params({"quota_mode": "all_species", "reserve_count": 0})
+        self.assertEqual(cfg_zero.quota_mode, QuotaMode.ALL_SPECIES)
+        self.assertEqual(cfg_zero.effective_reserve_count, 1)
+
+        planner = GlenSellPlanner(empty_rec, cfg_zero)
+        self.assertTrue(planner.has_pending_work)
+
+        # Single-fish slot (stock=1) must be skipped (per-slot reserve >= 1)
+        d_single = planner.evaluate_and_commit(
+            SlotObservation(name="黑带软棘鱼", category="水生生物·海鱼", stars=3, stock=1)
+        )
+        self.assertEqual((d_single.action, d_single.reason), ("SKIP", SkipReason.RESERVE_LIMIT))
+
+        # Multi-fish slots of different species/stars each independently keep 1
+        d_a = planner.evaluate_and_commit(
+            SlotObservation(name="花鮨", category="水生生物·海鱼", stars=1, stock=14)
+        )
+        d_b = planner.evaluate_and_commit(
+            SlotObservation(name="花鮨", category="水生生物·海鱼", stars=1, stock=3)
+        )
+        d_c = planner.evaluate_and_commit(
+            SlotObservation(name="草鱼", category="水生生物·河鱼", stars=2, stock=5)
+        )
+        self.assertEqual((d_a.action, d_a.target_qty), ("SELECT", 13))
+        self.assertEqual((d_b.action, d_b.target_qty), ("SELECT", 2))
+        self.assertEqual((d_c.action, d_c.target_qty), ("SELECT", 4))
+
+        # Safety filters still apply in ALL_SPECIES mode
+        d_undonated = planner.evaluate_and_commit(
+            SlotObservation(name="彩虹鱥", category="水生生物·河鱼", stars=1, stock=5, is_undonated=True)
+        )
+        d_radiant = planner.evaluate_and_commit(
+            SlotObservation(name="花鮨", category="水生生物·海鱼", stars=2, stock=4, is_radiant=True)
+        )
+        d_insect = planner.evaluate_and_commit(
+            SlotObservation(name="花鮨", category="陆生生物·昆虫", stars=1, stock=4)
+        )
+        self.assertEqual((d_undonated.action, d_undonated.reason), ("SKIP", SkipReason.UNDONATED))
+        self.assertEqual((d_radiant.action, d_radiant.reason), ("SKIP", SkipReason.RADIANT))
+        self.assertEqual((d_insect.action, d_insect.reason), ("SKIP", SkipReason.NOT_AQUATIC))
+
+        # Higher reserve_count (e.g. 2) is honored
+        planner_r2 = GlenSellPlanner(
+            empty_rec,
+            GlenSellConfig(quota_mode=QuotaMode.ALL_SPECIES, reserve_count=2),
+        )
+        d_r2_skip = planner_r2.evaluate_and_commit(
+            SlotObservation(name="草鱼", category="水生生物·河鱼", stars=1, stock=2)
+        )
+        d_r2_sel = planner_r2.evaluate_and_commit(
+            SlotObservation(name="草鱼", category="水生生物·河鱼", stars=1, stock=6)
+        )
+        self.assertEqual((d_r2_skip.action, d_r2_skip.reason), ("SKIP", SkipReason.RESERVE_LIMIT))
+        self.assertEqual((d_r2_sel.action, d_r2_sel.target_qty), ("SELECT", 4))
+
+    def test_note_preselected_quota_and_summary_warning(self) -> None:
+        rec = self._make_record({"花鮨": 5})
+        planner = GlenSellPlanner(rec, GlenSellConfig(quota_mode=QuotaMode.TODAY_QUOTA))
+        planner.note_preselected_quota("花鮨", 3)
+        self.assertEqual(planner.remaining_quota["花鮨"], 2)
+        planner.record_skip(SkipReason.ALREADY_SELECTED)
+        text = planner.summary().format_zh()
+        self.assertIn("已手动预选", text)
+
 
 class GlenSellActionSafetyTests(unittest.TestCase):
     def test_safe_click_blocks_forbidden_sell_button_roi(self) -> None:
@@ -351,7 +395,11 @@ class GlenSellActionSafetyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             rt = _EmptyRuntime()
-            result = gs_action.run_glen_auto_select_daily_fish(rt, {}, root=Path(tmp))
+            with (
+                patch.object(gs_action, "is_multi_account_stats_enabled", return_value=False),
+                patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+            ):
+                result = gs_action.run_glen_auto_select_daily_fish(rt, {}, root=Path(tmp))
             self.assertTrue(result.succeeded)
             self.assertEqual(result.stop_reason, "no_today_records")
             self.assertEqual(rt.clicks, [])
@@ -574,7 +622,7 @@ class GlenSellActionSafetyTests(unittest.TestCase):
         def _fake_process(_rt, frame, slot, _planner):
             idx = slot.row * 4 + slot.col
             processed.append(idx)
-            return (frame, outcomes[idx])
+            return (frame, outcomes[idx], False)
 
         class _TailRuntime:
             stopped = False
@@ -627,6 +675,383 @@ class GlenSellActionSafetyTests(unittest.TestCase):
             # Processed: 4 top insects + 2 aquatic + 12 tail insects = 18 slots (stopped before slot 18..23)
             self.assertEqual(len(processed), 18)
             self.assertTrue(any("提前结束扫描" in line for line in rt.logs))
+
+    def test_non_16x9_viewport_gate_blocks_execution_safely(self) -> None:
+        class _ViewportRuntime:
+            stopped = False
+
+            def __init__(self, viewport: GameViewport) -> None:
+                self.viewport = viewport
+                self.logs: list[tuple[str, bool]] = []
+                self.clicks: list[tuple[int, int]] = []
+
+            def capture(self):
+                return np.zeros((720, 1280, 3), dtype=np.uint8)
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                self.logs.append((text, detail))
+
+            def click(self, x: int, y: int, *, post_delay: float = 0.35) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                return True
+
+        cases = [
+            ("16:10", GameViewport(frame_size=(1920, 1200), top=0, height=1200, left=0, width=1920)),
+            ("21:9", GameViewport(frame_size=(2560, 1080), top=0, height=1080, left=0, width=2560)),
+        ]
+        for label, vp in cases:
+            with self.subTest(aspect=label):
+                self.assertNotEqual(vp.detected_profile, DisplayProfile.WINDOWED)
+                rt = _ViewportRuntime(vp)
+                res = gs_action.run_glen_auto_select_daily_fish(rt, {})
+                self.assertFalse(res.succeeded)
+                self.assertEqual(res.stop_reason, "unsupported_display_profile")
+                self.assertEqual(rt.clicks, [])
+                self.assertTrue(any((not detail) and "16:9" in msg for msg, detail in rt.logs))
+
+        # 16:9 viewport passes the aspect gate and proceeds to screen check
+        vp_16x9 = GameViewport(frame_size=(1920, 1080), top=0, height=1080, left=0, width=1920)
+        self.assertEqual(vp_16x9.detected_profile, DisplayProfile.WINDOWED)
+        rt_ok = _ViewportRuntime(vp_16x9)
+        with patch.object(gs_action, "is_glen_sell_screen", return_value=False):
+            res_ok = gs_action.run_glen_auto_select_daily_fish(rt_ok, {})
+        self.assertEqual(res_ok.stop_reason, "not_glen_sell_screen")
+
+    def test_deselect_failure_aborts_with_user_visible_alert_on_all_three_branches(self) -> None:
+        def _make_slot(col: int) -> GridSlot:
+            cx, cy = 920 + col * 70, 120
+            return GridSlot(
+                row=0,
+                col=col,
+                cx=cx,
+                cy=cy,
+                score=0.95,
+                has_undonated_warn=False,
+                is_selected=False,
+                has_stack_number_hint=True,
+                cancel_btn_xy=(cx + 15, cy - 22),
+                stack_count_roi=(cx + 2, cy + 8, 34, 26),
+                selected_badge_roi=(cx - 28, cy - 36, 38, 26),
+            )
+
+        class _AbortRuntime:
+            stopped = False
+
+            def __init__(self) -> None:
+                self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                self.logs: list[tuple[str, bool]] = []
+                self.clicks: list[tuple[int, int]] = []
+
+            def capture(self):
+                return self.frame
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                self.logs.append((text, detail))
+
+            def click(self, x: int, y: int, *, post_delay: float = 0.35) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                return True
+
+        slots = [_make_slot(0), _make_slot(1)]
+        branches = [
+            ("bubble_none", None, True),
+            (
+                "decision_skip",
+                DetailBubbleInfo(
+                    raw_name="彩虹鱥",
+                    canonical_name="彩虹鱥",
+                    category="水生生物·河鱼",
+                    stars=1,
+                    selected_qty=3,
+                    is_undonated=True,
+                    is_radiant=False,
+                ),
+                True,
+            ),
+            (
+                "adjust_failed",
+                DetailBubbleInfo(
+                    raw_name="花鮨",
+                    canonical_name="花鮨",
+                    category="水生生物·海鱼",
+                    stars=1,
+                    selected_qty=5,
+                    is_undonated=False,
+                    is_radiant=False,
+                ),
+                False,
+            ),
+        ]
+
+        for branch_name, bubble_ret, adjust_ret in branches:
+            with self.subTest(branch=branch_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fs.upsert_fishing_session(
+                    session_id="s1",
+                    mode="coastal",
+                    started_at="2026-12-17T08:00:00+08:00",
+                    day_key=fs.server_day_key(),
+                    casts=5,
+                    catches=5,
+                    status="completed",
+                    fish={"花鮨": 5},
+                    root=root,
+                    account_key="default",
+                )
+                rt = _AbortRuntime()
+                with (
+                    patch.object(gs_action, "is_multi_account_stats_enabled", return_value=False),
+                    patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+                    patch.object(gs_action, "is_creature_tab_selected", return_value=True),
+                    patch.object(gs_action, "detect_grid_slots", return_value=slots),
+                    patch.object(gs_action, "read_tile_stack_count", return_value=5),
+                    patch.object(gs_action, "inspect_detail_bubble", return_value=bubble_ret),
+                    patch.object(gs_action, "detect_tile_selected", return_value=True),
+                    patch.object(gs_action, "_adjust_quantity_to_target", return_value=adjust_ret),
+                    patch.object(gs_action, "_deselect_slot", return_value=False),
+                ):
+                    res = gs_action.run_glen_auto_select_daily_fish(rt, {}, root=root)
+
+                self.assertFalse(res.succeeded)
+                self.assertEqual(res.stop_reason, "deselect_failed")
+                assert res.summary is not None
+                self.assertEqual(res.summary.skip_counts.get(SkipReason.DESELECT_FAILED), 1)
+                # Must alert visibly (detail=False) and abort before clicking slot 1
+                self.assertTrue(any((not detail) and "取消选中" in msg for msg, detail in rt.logs))
+                self.assertEqual(rt.clicks, [(slots[0].cx, slots[0].cy)])
+
+    def test_all_species_action_runs_without_today_records_or_uid_detection(self) -> None:
+        slot = GridSlot(
+            row=0,
+            col=0,
+            cx=920,
+            cy=120,
+            score=0.95,
+            has_undonated_warn=False,
+            is_selected=False,
+            has_stack_number_hint=True,
+            cancel_btn_xy=(935, 98),
+            stack_count_roi=(922, 128, 34, 26),
+            selected_badge_roi=(892, 84, 38, 26),
+        )
+
+        class _AllSpeciesRuntime:
+            stopped = False
+
+            def __init__(self) -> None:
+                self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                self.logs: list[str] = []
+                self.clicks: list[tuple[int, int]] = []
+
+            def capture(self):
+                return self.frame
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                del detail
+                self.logs.append(text)
+
+            def click(self, x: int, y: int, *, post_delay: float = 0.35) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = _AllSpeciesRuntime()
+            bubble = DetailBubbleInfo(
+                raw_name="草鱼",
+                canonical_name="草鱼",
+                category="水生生物·河鱼",
+                stars=2,
+                selected_qty=4,
+                is_undonated=False,
+                is_radiant=False,
+            )
+            with (
+                patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+                patch.object(gs_action, "is_creature_tab_selected", return_value=True),
+                patch.object(
+                    gs_action,
+                    "detect_account_key",
+                    side_effect=AssertionError("ALL_SPECIES must not call detect_account_key"),
+                ),
+                patch.object(
+                    gs_action,
+                    "load_today_fishing_record",
+                    side_effect=AssertionError("ALL_SPECIES must not load today record"),
+                ),
+                patch.object(gs_action, "detect_grid_slots", return_value=[slot]),
+                patch.object(gs_action, "read_tile_stack_count", return_value=4),
+                patch.object(gs_action, "inspect_detail_bubble", return_value=bubble),
+                patch.object(gs_action, "_adjust_quantity_to_target", return_value=True) as mock_adj,
+                patch.object(gs_action, "_scroll_grid_page", return_value=(rt.frame, False)),
+            ):
+                res = gs_action.run_glen_auto_select_daily_fish(
+                    rt,
+                    {"quota_mode": "all_species", "reserve_count": 0},
+                    root=Path(tmp),
+                )
+
+            self.assertTrue(res.succeeded)
+            self.assertEqual(res.stop_reason, "completed")
+            assert res.summary is not None
+            self.assertEqual(res.summary.quota_mode, QuotaMode.ALL_SPECIES)
+            self.assertEqual(res.summary.selected_slots, 1)
+            self.assertEqual(res.summary.selected_total_qty, 3)
+            # Even though reserve_count=0 was passed, ALL_SPECIES kept 1 (target_qty = 4 - 1 = 3)
+            self.assertEqual(mock_adj.call_args.kwargs["target_qty"], 3)
+
+    def test_preselected_slot_emits_user_warning_in_today_quota_mode(self) -> None:
+        slot = GridSlot(
+            row=0,
+            col=0,
+            cx=920,
+            cy=120,
+            score=0.95,
+            has_undonated_warn=False,
+            is_selected=True,
+            has_stack_number_hint=True,
+            cancel_btn_xy=(935, 98),
+            stack_count_roi=(922, 128, 34, 26),
+            selected_badge_roi=(892, 84, 38, 26),
+        )
+
+        class _PreselectedRuntime:
+            stopped = False
+
+            def __init__(self) -> None:
+                self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                self.logs: list[tuple[str, bool]] = []
+                self.clicks: list[tuple[int, int]] = []
+
+            def capture(self):
+                return self.frame
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                self.logs.append((text, detail))
+
+            def click(self, x: int, y: int, *, post_delay: float = 0.35) -> bool:
+                del post_delay
+                self.clicks.append((x, y))
+                return True
+
+        rec = fs.TodayFishingRecord(
+            day_key="2026-12-17",
+            account_key="default",
+            fish={"花鮨": 3},
+            radiant_fish={},
+            non_radiant_fish={"花鮨": 3},
+            unidentified_catches=0,
+            session_count=1,
+        )
+        planner = GlenSellPlanner(rec, GlenSellConfig(quota_mode=QuotaMode.TODAY_QUOTA))
+        rt = _PreselectedRuntime()
+        _, outcome, deselect_failed = gs_action._process_single_slot(rt, rt.frame, slot, planner)
+        self.assertEqual(outcome, "unknown")
+        self.assertFalse(deselect_failed)
+        self.assertEqual(rt.clicks, [])
+        self.assertEqual(planner.skip_counts[SkipReason.ALREADY_SELECTED], 1)
+        self.assertTrue(any((not detail) and "预选" in msg for msg, detail in rt.logs))
+
+    def test_multi_account_uid_detected_after_sell_screen_with_retry_and_safe_fallback_notice(self) -> None:
+        class _UidRuntime:
+            stopped = False
+
+            def __init__(self) -> None:
+                self.frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+                self.logs: list[tuple[str, bool]] = []
+                self.sleeps: list[float] = []
+
+            def capture(self):
+                return self.frame
+
+            def ocr(self, *, roi, frame=None):
+                del roi, frame
+                return []
+
+            def sleep(self, seconds: float) -> None:
+                self.sleeps.append(seconds)
+
+            def log(self, text: str, *, detail: bool = False) -> None:
+                self.logs.append((text, detail))
+
+        # 1. Not on sell screen -> must exit before calling detect_account_key
+        with tempfile.TemporaryDirectory() as tmp:
+            rt1 = _UidRuntime()
+            with (
+                patch.object(gs_action, "is_glen_sell_screen", return_value=False),
+                patch.object(gs_action, "is_multi_account_stats_enabled", return_value=True),
+                patch.object(
+                    gs_action,
+                    "detect_account_key",
+                    side_effect=AssertionError("Must not detect UID before verifying Glen sell screen"),
+                ),
+            ):
+                res1 = gs_action.run_glen_auto_select_daily_fish(rt1, {}, root=Path(tmp))
+            self.assertFalse(res1.succeeded)
+            self.assertEqual(res1.stop_reason, "not_glen_sell_screen")
+
+        # 2. On sell screen, UID fails first attempt then succeeds on retry -> loads matched account without logging raw UID
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret_uid = "876543210"
+            fs.upsert_fishing_session(
+                session_id="s-uid",
+                mode="coastal",
+                started_at="2026-12-17T08:00:00+08:00",
+                day_key=fs.server_day_key(),
+                casts=3,
+                catches=3,
+                status="completed",
+                fish={"花鮨": 3},
+                root=root,
+                account_key=f"CN:{secret_uid}",
+            )
+            rt2 = _UidRuntime()
+            with (
+                patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+                patch.object(gs_action, "is_multi_account_stats_enabled", return_value=True),
+                patch.object(gs_action, "detect_account_key", side_effect=[None, f"CN:{secret_uid}"]) as mock_uid,
+                patch.object(gs_action, "is_creature_tab_selected", return_value=True),
+                patch.object(gs_action, "detect_grid_slots", return_value=[]),
+            ):
+                res2 = gs_action.run_glen_auto_select_daily_fish(rt2, {}, root=root)
+            self.assertTrue(res2.succeeded)
+            self.assertEqual(mock_uid.call_count, 2)
+            assert res2.summary is not None
+            self.assertEqual(res2.summary.account_key, f"CN:{secret_uid}")
+            self.assertFalse(any(secret_uid in msg for msg, _ in rt2.logs))
+
+        # 3. On sell screen, all 3 UID retries fail -> logs explicit fallback notice (detail=False) and falls back to default.json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rt3 = _UidRuntime()
+            with (
+                patch.object(gs_action, "is_glen_sell_screen", return_value=True),
+                patch.object(gs_action, "is_multi_account_stats_enabled", return_value=True),
+                patch.object(gs_action, "detect_account_key", return_value=None) as mock_uid3,
+            ):
+                res3 = gs_action.run_glen_auto_select_daily_fish(rt3, {}, root=root)
+            self.assertEqual(mock_uid3.call_count, gs_action.UID_DETECT_MAX_ATTEMPTS)
+            self.assertEqual(res3.stop_reason, "no_today_records")
+            self.assertTrue(any((not detail) and "default.json" in msg for msg, detail in rt3.logs))
 
 
 if __name__ == "__main__":

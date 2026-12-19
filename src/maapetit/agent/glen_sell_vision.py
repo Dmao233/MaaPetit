@@ -23,6 +23,8 @@ import numpy as np
 from maapetit.agent.fishing_vision import is_radiant_catch_text
 from maapetit.agent.glen_sell_plan import canonicalize_known_fish
 from maapetit.agent.img_types import F32Array, Frame
+from maapetit.agent.task_control import TaskStopped
+from maapetit.agent.vision import read_image
 from maapetit.paths import app_root
 
 if TYPE_CHECKING:
@@ -145,7 +147,7 @@ def load_undonated_warn_template() -> Frame | None:
     path = app_root() / _WARN_TEMPLATE_REL_PATH
     if not path.is_file():
         return None
-    tpl = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    tpl = read_image(path, cv2.IMREAD_COLOR)
     return tpl if tpl is not None and tpl.size > 0 else None
 
 
@@ -488,6 +490,8 @@ def _run_only_rec_int(
     }
     try:
         detail = run_recognition("MaaPetit_Daily_OCR", image, override)
+    except TaskStopped:
+        raise
     except Exception:
         return (None, 0.0)
 

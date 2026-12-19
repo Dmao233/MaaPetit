@@ -11,21 +11,25 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-import cv2
 import numpy as np
 from maa.custom_action import CustomAction
 
 from maapetit.agent.client_config import parse_custom_param
+from maapetit.agent.daily.clock import server_day_key
 from maapetit.agent.daily.runtime import Runtime
 from maapetit.agent.fishing_stats import (
+    TodayFishingRecord,
     detect_account_key,
     is_multi_account_stats_enabled,
     load_today_fishing_record,
 )
+from maapetit.agent.game_view import DisplayProfile
 from maapetit.agent.glen_sell_plan import (
+    SKIP_REASON_ZH,
     GlenSellConfig,
     GlenSellPlanner,
     GlenSellSummary,
+    QuotaMode,
     SkipReason,
     SlotDecision,
     SlotObservation,
@@ -67,6 +71,8 @@ MAX_CLICKS_PER_ROUND = 7
 SLIDER_JUMP_MIN_DIFF = 10
 NON_AQUATIC_TAIL_STOP_STREAK = 12
 ROW_SIGNATURE_MAD_THRESHOLD = 5.5
+UID_DETECT_MAX_ATTEMPTS = 3
+UID_DETECT_RETRY_DELAY_S = 0.25
 
 SlotCategoryOutcome = Literal["aquatic", "non_aquatic", "unknown"]
 
@@ -250,6 +256,45 @@ def _scroll_grid_page(runtime: Any, prev_frame: Frame) -> tuple[Frame, bool]:
     return (latest_frame, False)
 
 
+def _is_supported_16x9_viewport(runtime: Any) -> tuple[bool, DisplayProfile | None]:
+    """Return `(is_16x9, detected_profile)` for the runtime's latest captured viewport."""
+    viewport = getattr(runtime, "viewport", None)
+    if viewport is None:
+        return (True, None)
+    profile = getattr(viewport, "detected_profile", None)
+    if not isinstance(profile, DisplayProfile):
+        return (True, None)
+    return (profile == DisplayProfile.WINDOWED, profile)
+
+
+def _detect_account_key_with_retry(
+    runtime: Any,
+    frame: Frame,
+    *,
+    root: Path | None = None,
+    max_attempts: int = UID_DETECT_MAX_ATTEMPTS,
+) -> tuple[str | None, Frame]:
+    """Detect bottom-right UID on the Glen sell screen with light retries for light-beige contrast."""
+    latest_frame = frame
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        if runtime.stopped:
+            return (None, latest_frame)
+        if attempt > 0:
+            sleep_fn = getattr(runtime, "sleep", None)
+            if callable(sleep_fn):
+                sleep_fn(UID_DETECT_RETRY_DELAY_S)
+            if runtime.stopped:
+                return (None, latest_frame)
+            latest_frame = runtime.capture()
+            if runtime.stopped:
+                return (None, latest_frame)
+        detected = detect_account_key(runtime, frame=latest_frame, root=root)
+        if detected:
+            return (detected, latest_frame)
+    return (None, latest_frame)
+
+
 def _group_slots_by_row(slots: list[GridSlot]) -> list[list[GridSlot]]:
     by_row: dict[int, list[GridSlot]] = {}
     for slot in slots:
@@ -262,33 +307,53 @@ def _process_single_slot(
     frame: Frame,
     slot: GridSlot,
     planner: GlenSellPlanner,
-) -> tuple[Frame, SlotCategoryOutcome]:
-    """Inspect one grid slot and either leave it verified-selected or fail-closed deselected."""
+) -> tuple[Frame, SlotCategoryOutcome, bool]:
+    """Inspect one grid slot and either leave it verified-selected or fail-closed deselected.
+
+    Returns `(latest_frame, category_outcome, deselect_failed)`. When `deselect_failed` is
+    True, the caller must abort immediately and alert the user to manually review selection.
+    """
     if slot.is_selected:
         planner.record_skip(SkipReason.ALREADY_SELECTED)
-        return (frame, "unknown")
+        if planner.config.quota_mode == QuotaMode.TODAY_QUOTA:
+            runtime.log(
+                f"提示：检测到格子 ({slot.row},{slot.col}) 在启动前已处于选中状态，已安全跳过未改动；"
+                "当前为今日配额模式，该预选数量未计入配额扣减，请在点击出售前核对总数（或清空预选后重跑）。",
+                detail=False,
+            )
+        return (frame, "unknown", False)
 
     if planner.config.exclude_undonated and slot.has_undonated_warn:
         planner.record_skip(SkipReason.UNDONATED)
-        return (frame, "unknown")
+        return (frame, "unknown", False)
 
     tile_stock = read_tile_stack_count(runtime, frame, slot)
-    if tile_stock is not None and tile_stock <= planner.config.reserve_count:
+    if tile_stock is not None and tile_stock <= planner.config.effective_reserve_count:
         planner.record_skip(SkipReason.RESERVE_LIMIT)
-        return (frame, "unknown")
+        return (frame, "unknown", False)
 
     _safe_click(runtime, slot.cx, slot.cy, post_delay=0.35)
     if runtime.stopped:
-        return (frame, "unknown")
+        return (frame, "unknown", False)
 
     after_click = runtime.capture()
     bubble = inspect_detail_bubble(runtime, after_click, slot)
     if bubble is None:
         if detect_tile_selected(after_click, slot.cx, slot.cy):
-            _deselect_slot(runtime, slot)
+            deselected = _deselect_slot(runtime, slot)
             after_click = runtime.capture()
+            if not deselected:
+                runtime.log(
+                    f"严重告警：格子 ({slot.row},{slot.col}) 未能识别详情气泡，且重试取消选中仍未确认成功！"
+                    "已中止任务，请手动检查并取消多余勾选。",
+                    detail=False,
+                )
+                if not runtime.stopped:
+                    planner.record_skip(SkipReason.DESELECT_FAILED)
+                    return (after_click, "unknown", True)
+                return (after_click, "unknown", False)
         planner.record_skip(SkipReason.LOW_CONFIDENCE)
-        return (after_click, "unknown")
+        return (after_click, "unknown", False)
 
     if is_aquatic_category(bubble.category):
         category_outcome: SlotCategoryOutcome = "aquatic"
@@ -312,14 +377,20 @@ def _process_single_slot(
         reason = decision.reason or SkipReason.LOW_CONFIDENCE
         if detect_tile_selected(after_click, slot.cx, slot.cy):
             deselected = _deselect_slot(runtime, slot)
-            if not deselected:
-                runtime.log(
-                    f"警告：格子 ({slot.row},{slot.col}) 跳过原因={reason.value}，取消选中未确认成功。",
-                    detail=True,
-                )
             after_click = runtime.capture()
+            if not deselected:
+                reason_zh = SKIP_REASON_ZH.get(reason, reason.value)
+                runtime.log(
+                    f"严重告警：格子 ({slot.row},{slot.col}) 跳过原因={reason_zh}，但重试取消选中仍未确认成功！"
+                    "已中止任务，请手动检查并取消多余勾选。",
+                    detail=False,
+                )
+                if not runtime.stopped:
+                    planner.record_skip(SkipReason.DESELECT_FAILED)
+                    return (after_click, category_outcome, True)
+                return (after_click, category_outcome, False)
         planner.record_skip(reason)
-        return (after_click, category_outcome)
+        return (after_click, category_outcome, False)
 
     assert decision.stock is not None
     adjusted_ok = _adjust_quantity_to_target(
@@ -333,18 +404,30 @@ def _process_single_slot(
     )
     if not adjusted_ok:
         runtime.log(
-            f"警告：{decision.canonical_name}({decision.stars}★) 调整数量至 {decision.target_qty} 校验失败，执行 Fail-Closed 取消选中。"
+            f"警告：{decision.canonical_name}({decision.stars}★) 调整数量至 {decision.target_qty} 校验失败，执行 Fail-Closed 取消选中。",
+            detail=False,
         )
-        _deselect_slot(runtime, slot)
+        deselected = _deselect_slot(runtime, slot)
+        after_deselect = runtime.capture()
+        if not deselected:
+            runtime.log(
+                f"严重告警：{decision.canonical_name}({decision.stars}★) 调数复核失败后，重试取消选中仍未确认成功！"
+                "已中止任务，请手动检查并取消多余勾选。",
+                detail=False,
+            )
+            if not runtime.stopped:
+                planner.record_skip(SkipReason.DESELECT_FAILED)
+                return (after_deselect, category_outcome, True)
+            return (after_deselect, category_outcome, False)
         planner.record_skip(SkipReason.QUANTITY_VERIFY_FAILED)
-        return (runtime.capture(), category_outcome)
+        return (after_deselect, category_outcome, False)
 
     planner.commit_selection(decision)
     runtime.log(
         f"已勾选：{decision.canonical_name}({decision.stars}★) x{decision.target_qty} / 持有 {decision.stock}",
         detail=True,
     )
-    return (runtime.capture(), category_outcome)
+    return (runtime.capture(), category_outcome, False)
 
 
 def run_glen_auto_select_daily_fish(
@@ -353,29 +436,58 @@ def run_glen_auto_select_daily_fish(
     *,
     root: Path | None = None,
 ) -> GlenSellRunResult:
-    """Execute the Glen Shop daily-caught fish auto-selection loop (never clicks sell)."""
+    """Execute the Glen Shop fish auto-selection loop (never clicks sell)."""
     config = GlenSellConfig.from_params(params)
     frame = runtime.capture()
     if runtime.stopped:
         return GlenSellRunResult(False, "manual_stop")
 
-    account_key: str | None = None
-    if is_multi_account_stats_enabled(root):
-        account_key = detect_account_key(runtime, frame=frame, root=root)
-    record = load_today_fishing_record(account_key=account_key, root=root)
-    if not record.has_records:
+    is_16x9, detected_profile = _is_supported_16x9_viewport(runtime)
+    if not is_16x9:
         runtime.log(
-            f"今日（{record.day_key}）暂无可出售的非焕彩钓获记录，格连自动勾选已安全退出。"
+            f"格连自动勾选当前仅支持 16:9 画面比例（检测到 {detected_profile}），为避免坐标偏移误点已安全退出。",
+            detail=False,
         )
-        return GlenSellRunResult(
-            True,
-            "no_today_records",
-            summary=GlenSellPlanner(record, config).summary(),
-        )
+        return GlenSellRunResult(False, "unsupported_display_profile")
 
     if not is_glen_sell_screen(runtime, frame):
-        runtime.log("未检测到格连商店出售界面（需左上角「格连商店」与左下角「买东西」），请先打开格连商店出售页。")
+        runtime.log(
+            "未检测到格连商店出售界面（需左上角「格连商店」与左下角「买东西」），请先打开格连商店出售页。"
+        )
         return GlenSellRunResult(False, "not_glen_sell_screen")
+
+    if config.quota_mode == QuotaMode.ALL_SPECIES:
+        record = TodayFishingRecord(
+            day_key=server_day_key(),
+            account_key="all_species",
+            fish={},
+            radiant_fish={},
+            non_radiant_fish={},
+            unidentified_catches=0,
+            session_count=0,
+        )
+    else:
+        account_key: str | None = None
+        if is_multi_account_stats_enabled(root):
+            account_key, frame = _detect_account_key_with_retry(runtime, frame, root=root)
+            if runtime.stopped:
+                return GlenSellRunResult(False, "manual_stop")
+            if account_key is None:
+                runtime.log(
+                    "提示：已开启多账号钓鱼统计，但在格连商店出售页重试识别右下角账号 UID 失败（可能受浅色背景干扰），"
+                    "将回退读取默认账号（default.json）的今日钓获记录；如记录不符请手动核对。",
+                    detail=False,
+                )
+        record = load_today_fishing_record(account_key=account_key, root=root)
+        if not record.has_records:
+            runtime.log(
+                f"今日（{record.day_key}）暂无可出售的非焕彩钓获记录，格连自动勾选已安全退出。"
+            )
+            return GlenSellRunResult(
+                True,
+                "no_today_records",
+                summary=GlenSellPlanner(record, config).summary(),
+            )
 
     tab_frame = _ensure_creature_tab(runtime, frame)
     if tab_frame is None:
@@ -383,18 +495,24 @@ def run_glen_auto_select_daily_fish(
     frame = tab_frame
 
     planner = GlenSellPlanner(record, config)
-    runtime.log(
-        f"开始格连自动勾选当日钓获鱼（日期 {record.day_key}，今日非焕彩鱼种 {len(planner.initial_quota)} 种共 {record.total_non_radiant} 条，模式 {config.quota_mode.value}，留存 {config.reserve_count} 条，绝不自动点击出售）。"
-    )
+    if config.quota_mode == QuotaMode.ALL_SPECIES:
+        runtime.log(
+            f"开始格连自动勾选（全部鱼种清仓模式，不依赖今日钓获记录，每格至少留存 {config.effective_reserve_count} 条，绝不自动点击出售）。"
+        )
+    else:
+        runtime.log(
+            f"开始格连自动勾选当日钓获鱼（日期 {record.day_key}，今日非焕彩鱼种 {len(planner.initial_quota)} 种共 {record.total_non_radiant} 条，模式 {config.quota_mode.value}，留存 {config.effective_reserve_count} 条，绝不自动点击出售）。"
+        )
 
     seen_rows: list[F32Array] = []
     stagnant_scrolls = 0
     seen_any_aquatic = False
     consecutive_non_aquatic = 0
     tail_stopped = False
+    deselect_failed = False
 
     for _page in range(MAX_SCROLL_PAGES):
-        if runtime.stopped or not planner.has_pending_work or tail_stopped:
+        if runtime.stopped or not planner.has_pending_work or tail_stopped or deselect_failed:
             break
 
         slots = detect_grid_slots(frame)
@@ -403,15 +521,18 @@ def run_glen_auto_select_daily_fish(
 
         row_groups = _group_slots_by_row(slots)
         for row_slots in row_groups:
-            if runtime.stopped or not planner.has_pending_work or tail_stopped:
+            if runtime.stopped or not planner.has_pending_work or tail_stopped or deselect_failed:
                 break
             row_sig = _row_signature(frame, row_slots)
             if _row_already_seen(row_sig, seen_rows):
                 continue
             for slot in row_slots:
-                if runtime.stopped or not planner.has_pending_work or tail_stopped:
+                if runtime.stopped or not planner.has_pending_work or tail_stopped or deselect_failed:
                     break
-                frame, outcome = _process_single_slot(runtime, frame, slot, planner)
+                frame, outcome, failed_deselect = _process_single_slot(runtime, frame, slot, planner)
+                if failed_deselect:
+                    deselect_failed = True
+                    break
                 if outcome == "aquatic":
                     seen_any_aquatic = True
                     consecutive_non_aquatic = 0
@@ -423,12 +544,14 @@ def run_glen_auto_select_daily_fish(
                         )
                         tail_stopped = True
                         break
+            if deselect_failed:
+                break
             seen_rows.append(row_sig)
             post_row_sig = _row_signature(frame, row_slots)
             if not _row_already_seen(post_row_sig, seen_rows):
                 seen_rows.append(post_row_sig)
 
-        if runtime.stopped or not planner.has_pending_work or tail_stopped:
+        if runtime.stopped or not planner.has_pending_work or tail_stopped or deselect_failed:
             break
 
         frame, moved = _scroll_grid_page(runtime, frame)
@@ -442,10 +565,18 @@ def run_glen_auto_select_daily_fish(
                 break
 
     summary = planner.summary()
-    stop_reason = "manual_stop" if runtime.stopped else "completed"
+    if deselect_failed:
+        stop_reason = "deselect_failed"
+        succeeded = False
+    elif runtime.stopped:
+        stop_reason = "manual_stop"
+        succeeded = False
+    else:
+        stop_reason = "completed"
+        succeeded = True
     runtime.log(summary.format_zh())
     return GlenSellRunResult(
-        succeeded=not runtime.stopped,
+        succeeded=succeeded,
         stop_reason=stop_reason,
         summary=summary,
     )
